@@ -906,6 +906,50 @@ async function writeSnapshot(client, data) {
   }
 }
 
+async function getStudentAuthPg(usn) {
+  const { rows } = await getPool().query(
+    'SELECT usn, email, name, password_hash FROM student_auth WHERE usn = $1 LIMIT 1',
+    [String(usn).toUpperCase()]
+  );
+  if (rows.length === 0) return null;
+  const r = rows[0];
+  return { usn: r.usn, email: r.email, name: r.name, role: 'Student', passwordHash: r.password_hash };
+}
+
+async function upsertStudentAuthPg({ usn, email, name, passwordHash }) {
+  await getPool().query(
+    `INSERT INTO student_auth (usn, email, name, password_hash, updated_at)
+     VALUES ($1, $2, $3, $4, NOW())
+     ON CONFLICT (usn) DO UPDATE SET
+       email = EXCLUDED.email,
+       name = EXCLUDED.name,
+       password_hash = EXCLUDED.password_hash,
+       updated_at = NOW()`,
+    [String(usn).toUpperCase(), String(email).toLowerCase(), String(name), String(passwordHash)]
+  );
+}
+
+async function deleteStudentAuthPg(usn) {
+  await getPool().query('DELETE FROM student_auth WHERE usn = $1', [String(usn).toUpperCase()]);
+}
+
+async function getAdminAuthPg(email) {
+  const { rows } = await getPool().query(
+    'SELECT role, role_name, admin_name, department, email, password_hash FROM admin_auth WHERE email = $1 LIMIT 1',
+    [String(email).toLowerCase()]
+  );
+  if (rows.length === 0) return null;
+  const r = rows[0];
+  return {
+    role: r.role,
+    roleName: r.role_name,
+    adminName: r.admin_name,
+    department: r.department,
+    email: r.email,
+    passwordHash: r.password_hash,
+  };
+}
+
 async function revokeTokenPg(jti, expiresAtMs) {
   await getPool().query(
     'INSERT INTO revoked_tokens (jti, expires_at) VALUES ($1, $2) ON CONFLICT (jti) DO NOTHING',
@@ -957,6 +1001,10 @@ module.exports = {
   withTransaction,
   readSnapshot,
   writeSnapshot,
+  getStudentAuthPg,
+  upsertStudentAuthPg,
+  deleteStudentAuthPg,
+  getAdminAuthPg,
   revokeTokenPg,
   isTokenRevokedPg,
   getPgHealth,

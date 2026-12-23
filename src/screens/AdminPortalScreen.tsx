@@ -136,6 +136,18 @@ export const ADMIN_DESKS: Record<AdminRole, AdminDeskMeta> = {
     scope: '8–10 Days academic leave sanctioning, CIE marks edit, and attendance percentage monitoring.',
     jurisdiction: '8–10d academic leaves, CIE marks & attendance',
   },
+  Guard: {
+    role: 'Guard',
+    roleName: 'Campus Gate Security Guard',
+    department: 'Campus Security & Gate Verification',
+    adminName: 'Main Gate Security Desk',
+    icon: 'qr-code',
+    themeColor: '#0F766E',
+    color: '#0F766E',
+    title: 'Gate Security Guard',
+    scope: 'Outing exit/return barcode verification, approved leave return check-in, and gate movement logs only.',
+    jurisdiction: 'Gate exit/return scans & logs only',
+  },
 };
 
 export const renderRoleIcon = (role: AdminRole, size = 18, color = '#FFFFFF') => {
@@ -148,6 +160,8 @@ export const renderRoleIcon = (role: AdminRole, size = 18, color = '#FFFFFF') =>
       return <Users size={size} color={color} />;
     case 'HOD':
       return <GraduationCap size={size} color={color} />;
+    case 'Guard':
+      return <QrCode size={size} color={color} />;
     default:
       return <Award size={size} color={color} />;
   }
@@ -283,10 +297,28 @@ export const AdminPortalScreen: React.FC<{ navigation: any }> = ({ navigation })
   const [duplicateReason, setDuplicateReason] = useState('Urgent late leave application - family visit');
   const [duplicateDestination, setDuplicateDestination] = useState('Home');
 
+  // Guard Desk Quick Scan State (least-privilege gate operations only)
+  const [guardUsn, setGuardUsn] = useState('');
+  const [guardGate, setGuardGate] = useState('Campus Main Gate 1');
+  const [guardAction, setGuardAction] = useState<'Check Out' | 'Check In'>('Check Out');
+  const [guardRemarks, setGuardRemarks] = useState('');
+  const [guardOutings, setGuardOutings] = useState<any[]>([]);
+  const [guardBusy, setGuardBusy] = useState(false);
+
   // Load Data
   const loadAdminData = useCallback(async () => {
     try {
       setIsLoading(true);
+      if (authenticatedRole === 'Guard') {
+        const [logs, outingsRes] = await Promise.all([
+          api.getGateLogs(),
+          api.getOutings(),
+        ]);
+        setGateLogs(Array.isArray(logs) ? logs : []);
+        setGuardOutings(Array.isArray(outingsRes) ? outingsRes : []);
+        return;
+      }
+
       const [leaves, grievances, ratings, stdList, logs, health, feed, acads, blocked, petitions] =
         await Promise.all([
           StorageService.getAllLeavesAdmin(),
@@ -316,7 +348,7 @@ export const AdminPortalScreen: React.FC<{ navigation: any }> = ({ navigation })
     } finally {
       setIsLoading(false);
     }
-  }, []);
+  }, [authenticatedRole]);
 
   useEffect(() => {
     let active = true;
@@ -783,17 +815,19 @@ Official signed allotment record has been certified.`
                 ]}
               >
                 {backendStatus?.online
-                  ? `Backend: Online (${backendStatus.url.replace('/api', '')}) • Syncing to server/data/db.json`
+                  ? `Backend: Online (${backendStatus.url.replace('/api', '')}) • Syncing to live API`
                   : 'Backend: Offline (Local Storage Mode) • Start server with "npm run server" to connect'}
               </Text>
             </View>
           </View>
 
           <View style={styles.gatewayGrid}>
-            {(['Warden', 'SWO', 'HOD', 'AO'] as AdminRole[]).map((r) => {
+            {(['Guard', 'Warden', 'SWO', 'HOD', 'AO'] as AdminRole[]).map((r) => {
               const conf = ADMIN_DESKS[r];
               const kpiText =
-                r === 'Warden'
+                r === 'Guard'
+                  ? 'Outing exit/return • Leave return • Gate logs'
+                  : r === 'Warden'
                   ? 'Leave approvals (1–5d) • Sick bay • Mess inspections'
                   : r === 'SWO'
                   ? 'Leave approvals (5–8d) • Grievances • Curfew controls'
@@ -1181,6 +1215,27 @@ Official signed allotment record has been certified.`
             <View style={styles.kpiCard}>
               <Text style={styles.kpiValue}>{aoPetitions.length}</Text>
               <Text style={styles.kpiLabel}>Petitions</Text>
+            </View>
+            <View style={styles.kpiCard}>
+              <Text style={styles.kpiValue}>{gateLogs.length}</Text>
+              <Text style={styles.kpiLabel}>Gate Scans</Text>
+            </View>
+          </>
+        )}
+
+        {selectedRole === 'Guard' && (
+          <>
+            <View style={styles.kpiCard}>
+              <Text style={[styles.kpiValue, { color: '#0F766E' }]}>
+                {guardOutings.filter((o) => o.status === 'Outpass Generated').length}
+              </Text>
+              <Text style={styles.kpiLabel}>Pending Exit</Text>
+            </View>
+            <View style={styles.kpiCard}>
+              <Text style={[styles.kpiValue, { color: '#D97706' }]}>
+                {guardOutings.filter((o) => o.status === 'Exited Gate').length}
+              </Text>
+              <Text style={styles.kpiLabel}>Outside Gate</Text>
             </View>
             <View style={styles.kpiCard}>
               <Text style={styles.kpiValue}>{gateLogs.length}</Text>
@@ -2679,6 +2734,164 @@ Official signed allotment record has been certified.`
                 </View>
               </View>
             )}
+          </View>
+        )}
+
+        {/* ========================================================
+            VIEW: GUARD (Least-Privilege Gate Verification Desk)
+           ======================================================== */}
+        {selectedRole === 'Guard' && (
+          <View style={styles.viewSection}>
+            <View style={styles.formCard}>
+              <Text style={styles.formTitle}>Record Gate Movement</Text>
+              <Text style={styles.fieldLabel}>Student USN</Text>
+              <TextInput
+                style={styles.formInput}
+                value={guardUsn}
+                onChangeText={(t) => setGuardUsn(t.toUpperCase())}
+                placeholder="e.g. 1RV22CS089"
+                autoCapitalize="characters"
+              />
+              <Text style={styles.fieldLabel}>Gate Station</Text>
+              <TextInput
+                style={styles.formInput}
+                value={guardGate}
+                onChangeText={setGuardGate}
+                placeholder="Campus Main Gate 1"
+              />
+              <Text style={styles.fieldLabel}>Action</Text>
+              <View style={{ flexDirection: 'row', gap: 10, marginBottom: 10 }}>
+                {(['Check Out', 'Check In'] as const).map((act) => (
+                  <TouchableOpacity
+                    key={act}
+                    style={[
+                      styles.passTypeBtn,
+                      guardAction === act && { backgroundColor: '#0F766E', borderColor: '#0F766E' },
+                    ]}
+                    onPress={() => setGuardAction(act)}
+                  >
+                    <Text style={[styles.passTypeBtnText, guardAction === act && { color: '#FFFFFF' }]}>
+                      {act}
+                    </Text>
+                  </TouchableOpacity>
+                ))}
+              </View>
+              <Text style={styles.fieldLabel}>Remarks (Optional)</Text>
+              <TextInput
+                style={styles.formInput}
+                value={guardRemarks}
+                onChangeText={setGuardRemarks}
+                placeholder="Outpass verified at gate"
+              />
+              <TouchableOpacity
+                style={[styles.primaryLoginBtn, { backgroundColor: '#0F766E', marginTop: 12, opacity: guardBusy ? 0.7 : 1 }]}
+                disabled={guardBusy}
+                onPress={async () => {
+                  const clean = guardUsn.trim().toUpperCase();
+                  if (!/^[A-Z0-9]{6,20}$/.test(clean)) {
+                    Alert.alert('Invalid USN', 'Enter a valid student USN to log gate movement.');
+                    return;
+                  }
+                  setGuardBusy(true);
+                  try {
+                    const created = await api.recordGateLog({
+                      usn: clean,
+                      action: guardAction,
+                      station: guardGate.trim() || 'Campus Main Gate 1',
+                      remarks: guardRemarks.trim() || `${guardAction} verified at gate.`,
+                    });
+                    if (!created) {
+                      Alert.alert('Unable to Record', 'Check backend connectivity and Guard session status.');
+                      return;
+                    }
+                    setGuardUsn('');
+                    setGuardRemarks('');
+                    await loadAdminData();
+                    Alert.alert('Gate Log Saved', `${guardAction} recorded for ${clean}.`);
+                  } finally {
+                    setGuardBusy(false);
+                  }
+                }}
+              >
+                <Text style={styles.primaryLoginBtnText}>
+                  {guardBusy ? 'Recording...' : `Log ${guardAction}`}
+                </Text>
+              </TouchableOpacity>
+            </View>
+
+            <View style={[styles.formCard, { marginTop: 14 }]}>
+              <Text style={styles.formTitle}>Active Outpasses ({guardOutings.filter((o) => o.status !== 'Returned & Closed').length})</Text>
+              {guardOutings.filter((o) => o.status !== 'Returned & Closed').length === 0 ? (
+                <Text style={styles.fieldLabel}>No pending or active outpasses right now.</Text>
+              ) : (
+                guardOutings
+                  .filter((o) => o.status !== 'Returned & Closed')
+                  .slice(0, 20)
+                  .map((out) => (
+                    <View
+                      key={out.id}
+                      style={{
+                        borderTopWidth: 1,
+                        borderTopColor: '#E2E8F0',
+                        paddingVertical: 10,
+                        flexDirection: 'row',
+                        alignItems: 'center',
+                        justifyContent: 'space-between',
+                        gap: 10,
+                      }}
+                    >
+                      <View style={{ flex: 1 }}>
+                        <Text style={{ fontSize: 13, fontWeight: '800', color: '#0F172A' }}>
+                          {out.usn} • {out.outpassToken || out.id}
+                        </Text>
+                        <Text style={{ fontSize: 11, color: '#64748B', marginTop: 2 }}>
+                          {out.status} • {out.destination || 'Local'} • Return by {out.expectedInTime || '—'}
+                        </Text>
+                      </View>
+                      <TouchableOpacity
+                        style={{
+                          backgroundColor: out.status === 'Outpass Generated' ? '#0F766E' : '#D97706',
+                          paddingHorizontal: 12,
+                          paddingVertical: 8,
+                          borderRadius: 8,
+                        }}
+                        onPress={async () => {
+                          const res =
+                            out.status === 'Outpass Generated'
+                              ? await api.markOutingExit(out.id, guardGate)
+                              : await api.markOutingReturn(out.id, guardGate);
+                          if (!res) {
+                            Alert.alert('Action Failed', 'Unable to update gate pass status.');
+                            return;
+                          }
+                          await loadAdminData();
+                        }}
+                      >
+                        <Text style={{ color: '#FFFFFF', fontSize: 12, fontWeight: '700' }}>
+                          {out.status === 'Outpass Generated' ? 'Mark Exit' : 'Mark Return'}
+                        </Text>
+                      </TouchableOpacity>
+                    </View>
+                  ))
+              )}
+            </View>
+
+            <View style={[styles.formCard, { marginTop: 14 }]}>
+              <Text style={styles.formTitle}>Recent Gate Logs ({gateLogs.length})</Text>
+              {gateLogs.slice(0, 15).map((log) => (
+                <View
+                  key={log.id}
+                  style={{ borderTopWidth: 1, borderTopColor: '#E2E8F0', paddingVertical: 8 }}
+                >
+                  <Text style={{ fontSize: 12, fontWeight: '700', color: '#0F172A' }}>
+                    {log.action} • {log.usn} • {log.station || 'Main Gate'}
+                  </Text>
+                  <Text style={{ fontSize: 11, color: '#64748B', marginTop: 2 }}>
+                    {log.timestamp} • Guard: {log.guardName || 'Security Desk'}
+                  </Text>
+                </View>
+              ))}
+            </View>
           </View>
         )}
       </ScrollView>

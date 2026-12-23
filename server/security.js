@@ -8,7 +8,7 @@ const STUDENT_TOKEN_TTL_MS = 24 * 60 * 60 * 1000; // 24 hours
 const LOGIN_WINDOW_MS = 15 * 60 * 1000; // 15 minutes
 const MAX_LOGIN_ATTEMPTS = 5;
 
-const ADMIN_ROLES = ['AO', 'Warden', 'SWO', 'HOD'];
+const ADMIN_ROLES = ['AO', 'Warden', 'SWO', 'HOD', 'Guard'];
 const ALLOWED_ROLES = [...ADMIN_ROLES, 'Student'];
 
 // =========================================================
@@ -92,7 +92,21 @@ const ADMIN_USERS = {
     email: (process.env.HOD_ADMIN_EMAIL || 'hod@aiet.edu.in').toLowerCase(),
     passwordHash: hashPassword(process.env.HOD_ADMIN_PASSWORD || 'hod@aiet2026'),
   },
+  Guard: {
+    role: 'Guard',
+    roleName: 'Campus Gate Security Guard',
+    adminName: 'Main Gate Security Desk',
+    department: 'Campus Security & Gate Verification',
+    email: (process.env.GUARD_ADMIN_EMAIL || 'guard@aiet.edu.in').toLowerCase(),
+    passwordHash: hashPassword(process.env.GUARD_ADMIN_PASSWORD || 'guard@aiet2026'),
+  },
 };
+
+function isStrongPassword(password) {
+  if (typeof password !== 'string') return false;
+  if (password.length < 8 || password.length > 128) return false;
+  return /[A-Za-z]/.test(password) && /\d/.test(password);
+}
 
 // Student directory stores ONLY scrypt hashes (configurable via STUDENT_DEFAULT_PASSWORD / env)
 function buildStudentAuthMap() {
@@ -205,11 +219,42 @@ function verifyToken(token) {
   }
 }
 
+let pgRevokeHook = null;
+let pgIsRevokedHook = null;
+
+function setPgRevocationHooks({ revoke, isRevoked }) {
+  pgRevokeHook = revoke;
+  pgIsRevokedHook = isRevoked;
+}
+
 function revokeToken(payload) {
   if (payload && payload.jti && payload.exp) {
     cleanupRevokedTokens();
     revokedTokenIds.set(payload.jti, payload.exp);
+    if (pgRevokeHook) {
+      Promise.resolve(pgRevokeHook(payload.jti, payload.exp)).catch((err) => {
+        console.error('[SECURITY] Failed persisting revoked token to PG:', err.message);
+      });
+    }
   }
+}
+
+async function isTokenRevokedAsync(payload) {
+  if (!payload?.jti) return true;
+  if (revokedTokenIds.has(payload.jti)) return true;
+  if (pgIsRevokedHook) {
+    try {
+      const revoked = await pgIsRevokedHook(payload.jti);
+      if (revoked) {
+        revokedTokenIds.set(payload.jti, payload.exp || Date.now() + 60000);
+        return true;
+      }
+    } catch (err) {
+      console.error('[SECURITY] PG revocation check failed (failing closed):', err.message);
+      return true;
+    }
+  }
+  return false;
 }
 
 function extractBearerToken(req) {
@@ -313,7 +358,7 @@ function createRateLimiter({ windowMs = 60 * 1000, max = 180, message = 'Too man
 // =========================================================
 // 6. AUTH & RBAC MIDDLEWARES
 // =========================================================
-function requireAuth(req, res, next) {
+async function requireAuth(req, res, next) {
   const token = extractBearerToken(req);
   if (!token) {
     return res.status(401).json({ error: 'Authentication required. Please sign in to continue.' });
@@ -321,6 +366,9 @@ function requireAuth(req, res, next) {
   const payload = verifyToken(token);
   if (!payload) {
     return res.status(401).json({ error: 'Session expired or invalid token. Please sign in again.' });
+  }
+  if (await isTokenRevokedAsync(payload)) {
+    return res.status(401).json({ error: 'Session has been revoked. Please sign in again.' });
   }
   req.user = payload;
   next();
@@ -482,9 +530,12 @@ module.exports = {
   ALLOWED_ROLES,
   hashPassword,
   verifyPassword,
+  isStrongPassword,
   signToken,
   verifyToken,
   revokeToken,
+  isTokenRevokedAsync,
+  setPgRevocationHooks,
   extractBearerToken,
   generateSecureToken,
   generateRecordId,

@@ -328,7 +328,7 @@ export interface HealthRoomLog {
   remarks?: string;
 }
 
-export type AdminRole = 'AO' | 'Warden' | 'SWO' | 'HOD';
+export type AdminRole = 'AO' | 'Warden' | 'SWO' | 'HOD' | 'Guard';
 
 export interface MasterActivityItem {
   id: string;

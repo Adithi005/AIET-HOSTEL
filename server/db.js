@@ -2,6 +2,7 @@ const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
 const pg = require('./postgres');
+const { setPgRevocationHooks } = require('./security');
 
 const USE_POSTGRES = pg.isPostgresConfigured();
 
@@ -714,6 +715,10 @@ async function initDb() {
   if (USE_POSTGRES) {
     if (!pgInitialized) {
       await pg.initPostgres(deepClone(initialData));
+      setPgRevocationHooks({
+        revoke: pg.revokeTokenPg,
+        isRevoked: pg.isTokenRevokedPg,
+      });
       pgInitialized = true;
     }
     return { engine: 'postgresql' };
@@ -770,6 +775,10 @@ module.exports = {
   readDbAsync,
   mutateDb,
   getIntegrityStatusAsync,
+  getStudentAuthPg: pg.getStudentAuthPg,
+  upsertStudentAuthPg: pg.upsertStudentAuthPg,
+  deleteStudentAuthPg: pg.deleteStudentAuthPg,
+  getAdminAuthPg: pg.getAdminAuthPg,
   readDb,
   writeDb,
   withDbLock,

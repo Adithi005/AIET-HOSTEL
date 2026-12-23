@@ -1,6 +1,6 @@
-import React, { useEffect } from 'react';
+import React, { useEffect, useState } from 'react';
 import { StatusBar } from 'expo-status-bar';
-import { StyleSheet, Platform, Alert, View, Text, TouchableOpacity } from 'react-native';
+import { StyleSheet, Platform, Alert, View, Text, TouchableOpacity, ActivityIndicator } from 'react-native';
 import * as ScreenCapture from 'expo-screen-capture';
 import { NavigationContainer } from '@react-navigation/native';
 import { createBottomTabNavigator } from '@react-navigation/bottom-tabs';
@@ -21,6 +21,9 @@ import { LeaveScreen } from './src/screens/LeaveScreen';
 import { ProfileScreen } from './src/screens/ProfileScreen';
 import { AdminPortalScreen } from './src/screens/AdminPortalScreen';
 import { DocumentScreen } from './src/screens/DocumentScreen';
+import { StudentLoginScreen } from './src/screens/StudentLoginScreen';
+import { SecureSessionService } from './src/services/secureSession';
+import { api } from './src/services/api';
 
 const Tab = createBottomTabNavigator();
 const Stack = createNativeStackNavigator();
@@ -134,6 +137,46 @@ class RootErrorBoundary extends React.Component<
 }
 
 export default function App() {
+  const [authReady, setAuthReady] = useState(false);
+  const [studentAuthenticated, setStudentAuthenticated] = useState(false);
+  const [offlineMode, setOfflineMode] = useState(false);
+  const [showAdminBeforeLogin, setShowAdminBeforeLogin] = useState(false);
+
+  useEffect(() => {
+    let active = true;
+    const unsubscribe = SecureSessionService.onStudentUnauthorized(() => {
+      if (active) {
+        setStudentAuthenticated(false);
+        setOfflineMode(false);
+      }
+    });
+
+    (async () => {
+      try {
+        const stored = await SecureSessionService.getStudentSession();
+        if (active && stored) {
+          const check = await api.verifyStudentSession();
+          if (!active) return;
+          if (check.ok || check.status === 0) {
+            setStudentAuthenticated(true);
+            if (check.ok) {
+              api.flushSyncQueue().catch(() => {});
+            }
+          } else {
+            await SecureSessionService.clearStudentSession();
+          }
+        }
+      } finally {
+        if (active) setAuthReady(true);
+      }
+    })();
+
+    return () => {
+      active = false;
+      unsubscribe();
+    };
+  }, []);
+
   useEffect(() => {
     let subscription: any = null;
     if (Platform.OS !== 'web') {
@@ -184,14 +227,43 @@ export default function App() {
         <View style={styles.webBackdrop}>
           <SafeAreaView style={styles.safeArea} edges={['top', 'left', 'right']}>
             <StatusBar style="dark" />
-            <NavigationContainer>
-              <Stack.Navigator screenOptions={{ headerShown: false }}>
-                <Stack.Screen name="MainTabs" component={BottomTabNavigator} />
-                <Stack.Screen name="Profile" component={ProfileScreen} />
-                <Stack.Screen name="AdminPortal" component={AdminPortalScreen} />
-                <Stack.Screen name="Documents" component={DocumentScreen} />
-              </Stack.Navigator>
-            </NavigationContainer>
+            {!authReady ? (
+              <View style={{ flex: 1, alignItems: 'center', justifyContent: 'center', backgroundColor: '#F8FAFC' }}>
+                <ActivityIndicator size="large" color={colors.primary} />
+                <Text style={{ marginTop: 10, fontSize: 13, fontWeight: '600', color: colors.textSecondary }}>
+                  Verifying secure session...
+                </Text>
+              </View>
+            ) : !studentAuthenticated && !offlineMode ? (
+              showAdminBeforeLogin ? (
+                <AdminPortalScreen
+                  navigation={{
+                    canGoBack: () => true,
+                    goBack: () => setShowAdminBeforeLogin(false),
+                    navigate: () => setShowAdminBeforeLogin(false),
+                  }}
+                />
+              ) : (
+                <StudentLoginScreen
+                  onAuthenticated={() => {
+                    setOfflineMode(false);
+                    setStudentAuthenticated(true);
+                    api.flushSyncQueue().catch(() => {});
+                  }}
+                  onContinueOffline={() => setOfflineMode(true)}
+                  onOpenAdminPortal={() => setShowAdminBeforeLogin(true)}
+                />
+              )
+            ) : (
+              <NavigationContainer>
+                <Stack.Navigator screenOptions={{ headerShown: false }}>
+                  <Stack.Screen name="MainTabs" component={BottomTabNavigator} />
+                  <Stack.Screen name="Profile" component={ProfileScreen} />
+                  <Stack.Screen name="AdminPortal" component={AdminPortalScreen} />
+                  <Stack.Screen name="Documents" component={DocumentScreen} />
+                </Stack.Navigator>
+              </NavigationContainer>
+            )}
           </SafeAreaView>
         </View>
       </SafeAreaProvider>

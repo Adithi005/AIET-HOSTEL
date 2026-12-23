@@ -50,7 +50,7 @@ CREATE TABLE IF NOT EXISTS student_auth (
 );
 
 CREATE TABLE IF NOT EXISTS admin_auth (
-  role VARCHAR(20) PRIMARY KEY CHECK (role IN ('AO', 'Warden', 'SWO', 'HOD')),
+  role VARCHAR(20) PRIMARY KEY CHECK (role IN ('AO', 'Warden', 'SWO', 'HOD', 'Guard')),
   role_name VARCHAR(120) NOT NULL,
   admin_name VARCHAR(120) NOT NULL,
   department VARCHAR(160) NOT NULL DEFAULT '',

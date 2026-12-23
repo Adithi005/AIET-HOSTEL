@@ -1,0 +1,50 @@
+services:
+  - type: web
+    name: aietnest-api
+    runtime: docker
+    rootDir: server
+    dockerfilePath: ./Dockerfile
+    plan: starter
+    healthCheckPath: /api/health
+    autoDeploy: true
+    envVars:
+      - key: NODE_ENV
+        value: production
+      - key: PORT
+        value: 5000
+      - key: DATABASE_URL
+        fromDatabase:
+          name: aietnest-db
+          property: connectionString
+      - key: AUTH_SECRET
+        sync: false
+      - key: ALLOWED_ORIGINS
+        sync: false
+      - key: AO_ADMIN_EMAIL
+        sync: false
+      - key: AO_ADMIN_PASSWORD
+        sync: false
+      - key: WARDEN_ADMIN_EMAIL
+        sync: false
+      - key: WARDEN_ADMIN_PASSWORD
+        sync: false
+      - key: SWO_ADMIN_EMAIL
+        sync: false
+      - key: SWO_ADMIN_PASSWORD
+        sync: false
+      - key: HOD_ADMIN_EMAIL
+        sync: false
+      - key: HOD_ADMIN_PASSWORD
+        sync: false
+      - key: GUARD_ADMIN_EMAIL
+        sync: false
+      - key: GUARD_ADMIN_PASSWORD
+        sync: false
+      - key: STUDENT_DEFAULT_PASSWORD
+        sync: false
+
+databases:
+  - name: aietnest-db
+    databaseName: aietnest
+    user: aietnest_app
+    plan: basic-256mb

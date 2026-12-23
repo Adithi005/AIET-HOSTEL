@@ -7,6 +7,10 @@ const {
   readDbAsync,
   mutateDb,
   getIntegrityStatusAsync,
+  getStudentAuthPg,
+  upsertStudentAuthPg,
+  deleteStudentAuthPg,
+  getAdminAuthPg,
   appendAuditLog,
   closeDb,
 } = require('./db');
@@ -14,10 +18,13 @@ const {
   ADMIN_USERS,
   STUDENT_USERS,
   ADMIN_ROLES,
+  hashPassword,
   verifyPassword,
+  isStrongPassword,
   signToken,
   verifyToken,
   revokeToken,
+  isTokenRevokedAsync,
   extractBearerToken,
   generateSecureToken,
   generateRecordId,
@@ -155,8 +162,9 @@ const asyncHandler = (fn) => (req, res, next) => {
 };
 
 // Role guards
-const anyAdmin = [requireAuth, requireRole(...ADMIN_ROLES)];
-const gateStaff = [requireAuth, requireRole('Warden', 'AO')];
+// NOTE: Guard is intentionally excluded from anyAdmin so security staff can ONLY perform gate operations.
+const anyAdmin = [requireAuth, requireRole('AO', 'Warden', 'SWO', 'HOD')];
+const gateStaff = [requireAuth, requireRole('Guard', 'Warden', 'AO')];
 
 app.disable('x-powered-by');
 app.set('trust proxy', 1);
@@ -284,8 +292,18 @@ app.post(
       });
     }
 
-    const matchedRole = ADMIN_ROLES.find((r) => ADMIN_USERS[r].email === email);
-    const user = matchedRole ? ADMIN_USERS[matchedRole] : null;
+    let user = null;
+    if (USE_POSTGRES) {
+      try {
+        user = await getAdminAuthPg(email);
+      } catch (err) {
+        console.error('[AUTH] PG admin lookup failed:', err.message);
+      }
+    }
+    if (!user) {
+      const matchedRole = ADMIN_ROLES.find((r) => ADMIN_USERS[r].email === email);
+      user = matchedRole ? ADMIN_USERS[matchedRole] : null;
+    }
     const passwordOk = user ? verifyPassword(password, user.passwordHash) : false;
 
     if (!user || !passwordOk) {
@@ -385,7 +403,17 @@ app.post(
       });
     }
 
-    const studentAuth = STUDENT_USERS.get(usn) || null;
+    let studentAuth = null;
+    if (USE_POSTGRES) {
+      try {
+        studentAuth = await getStudentAuthPg(usn);
+      } catch (err) {
+        console.error('[AUTH] PG student lookup failed:', err.message);
+      }
+    }
+    if (!studentAuth) {
+      studentAuth = STUDENT_USERS.get(usn) || null;
+    }
     const passwordOk = studentAuth ? verifyPassword(password, studentAuth.passwordHash) : false;
 
     if (!studentAuth || !passwordOk) {
@@ -435,6 +463,274 @@ app.post(
   })
 );
 
+app.post(
+  '/api/auth/student/register',
+  authLimiter,
+  asyncHandler(async (req, res) => {
+    const ip = getClientIp(req);
+    const usn = clampString(req.body?.usn, 20).toUpperCase();
+    const name = clampString(req.body?.name, 100);
+    const email = clampString(req.body?.email, 160).toLowerCase();
+    const password = typeof req.body?.password === 'string' ? req.body.password : '';
+    const branch = clampString(req.body?.branch, 100, 'Computer Science & Engineering');
+    const hostelBlock = clampString(req.body?.hostelBlock, 80, '');
+    const roomNumber = clampString(req.body?.roomNumber, 20, '');
+    const contactNumber = clampString(req.body?.contactNumber, 24, '');
+    const guardianContact = clampString(req.body?.guardianContact, 24, '');
+
+    if (!isValidUsn(usn)) {
+      return res.status(400).json({ error: 'Valid USN (6-20 alphanumeric characters) is required.' });
+    }
+    if (!name || name.length < 2) {
+      return res.status(400).json({ error: 'Full name is required.' });
+    }
+    if (!isValidEmail(email)) {
+      return res.status(400).json({ error: 'A valid institutional email address is required.' });
+    }
+    if (!isStrongPassword(password)) {
+      return res.status(400).json({
+        error: 'Password must be 8-128 characters long and contain both letters and numbers.',
+      });
+    }
+    if (contactNumber && !isValidPhone(contactNumber)) {
+      return res.status(400).json({ error: 'Invalid contact phone number.' });
+    }
+    if (guardianContact && !isValidPhone(guardianContact)) {
+      return res.status(400).json({ error: 'Invalid guardian phone number.' });
+    }
+
+    // Check duplicate USN or email in memory & PG
+    if (STUDENT_USERS.has(usn)) {
+      return res.status(409).json({ error: 'An account for this USN already exists. Please sign in.' });
+    }
+    for (const existing of STUDENT_USERS.values()) {
+      if (existing.email === email) {
+        return res.status(409).json({ error: 'This email address is already registered.' });
+      }
+    }
+    if (USE_POSTGRES) {
+      const existingPg = await getStudentAuthPg(usn);
+      if (existingPg) {
+        return res.status(409).json({ error: 'An account for this USN already exists. Please sign in.' });
+      }
+    }
+
+    const passwordHash = hashPassword(password);
+    const studentAuth = { usn, email, name, role: 'Student', passwordHash };
+
+    if (USE_POSTGRES) {
+      try {
+        await upsertStudentAuthPg(studentAuth);
+      } catch (err) {
+        if (err && err.code === '23505') {
+          return res.status(409).json({ error: 'USN or email is already registered.' });
+        }
+        throw err;
+      }
+    }
+    STUDENT_USERS.set(usn, studentAuth);
+
+    const profile = await executeMutation((db) => {
+      if (!db.profiles || typeof db.profiles !== 'object' || Array.isArray(db.profiles)) {
+        db.profiles = {};
+      }
+      const newProfile = {
+        usn,
+        name,
+        branch,
+        mail: email,
+        contactNumber,
+        guardianContact,
+        hostelBlock,
+        roomNumber,
+        currentSemester: 1,
+        academicYear: '2026-2027',
+        leavesCount: 0,
+        isOutingBlocked: false,
+        outingBlockReason: null,
+      };
+      db.profiles[usn] = newProfile;
+
+      if (!Array.isArray(db.students)) db.students = [];
+      if (!db.students.some((s) => String(s.usn).toUpperCase() === usn)) {
+        db.students.push({
+          usn,
+          name,
+          roomNumber,
+          hostelBlock,
+          branch,
+          year: '1st Year',
+          guardianContact,
+          deviceModel: clampString(req.body?.deviceModel, 100, 'Mobile App'),
+          activeDeviceId: generateRecordId('DEV').slice(0, 20),
+          isInsideCampus: true,
+        });
+      }
+
+      appendAuditLog(db, {
+        actor: usn,
+        role: 'Student',
+        action: 'STUDENT_REGISTERED',
+        targetType: 'student',
+        targetId: usn,
+        outcome: 'SUCCESS',
+        ip,
+      });
+      return newProfile;
+    });
+
+    const { token, expiresAt } = signToken(studentAuth);
+    res.status(201).json({
+      token,
+      expiresAt,
+      user: { role: 'Student', usn, name, email },
+      profile,
+    });
+  })
+);
+
+app.post(
+  '/api/auth/student/change-password',
+  requireAuth,
+  requireRole('Student'),
+  authLimiter,
+  asyncHandler(async (req, res) => {
+    const ip = getClientIp(req);
+    const currentPassword = typeof req.body?.currentPassword === 'string' ? req.body.currentPassword : '';
+    const newPassword = typeof req.body?.newPassword === 'string' ? req.body.newPassword : '';
+
+    if (!currentPassword || !newPassword) {
+      return res.status(400).json({ error: 'Current password and new password are required.' });
+    }
+    if (!isStrongPassword(newPassword)) {
+      return res.status(400).json({
+        error: 'New password must be 8-128 characters long and contain both letters and numbers.',
+      });
+    }
+    if (currentPassword === newPassword) {
+      return res.status(400).json({ error: 'New password must be different from your current password.' });
+    }
+
+    const usn = req.user.usn;
+    let studentAuth = null;
+    if (USE_POSTGRES) {
+      try {
+        studentAuth = await getStudentAuthPg(usn);
+      } catch (err) {
+        console.error('[AUTH] PG student lookup failed:', err.message);
+      }
+    }
+    if (!studentAuth) studentAuth = STUDENT_USERS.get(usn) || null;
+    if (!studentAuth || !verifyPassword(currentPassword, studentAuth.passwordHash)) {
+      await executeMutation((db) => {
+        appendAuditLog(db, {
+          actor: usn,
+          role: 'Student',
+          action: 'STUDENT_PASSWORD_CHANGE_FAILED',
+          outcome: 'DENIED',
+          ip,
+        });
+      });
+      return res.status(401).json({ error: 'Current password is incorrect.' });
+    }
+
+    const newHash = hashPassword(newPassword);
+    const updatedAuth = { ...studentAuth, passwordHash: newHash };
+    if (USE_POSTGRES) {
+      await upsertStudentAuthPg(updatedAuth);
+    }
+    STUDENT_USERS.set(usn, updatedAuth);
+
+    await executeMutation((db) => {
+      appendAuditLog(db, {
+        actor: usn,
+        role: 'Student',
+        action: 'STUDENT_PASSWORD_CHANGED',
+        targetType: 'student',
+        targetId: usn,
+        outcome: 'SUCCESS',
+        ip,
+      });
+    });
+
+    res.json({ success: true, message: 'Password updated successfully.' });
+  })
+);
+
+// Play Store Account Deletion Compliance (requires current password + revokes token + anonymizes PII)
+app.delete(
+  '/api/auth/student/account',
+  requireAuth,
+  requireRole('Student'),
+  authLimiter,
+  asyncHandler(async (req, res) => {
+    const ip = getClientIp(req);
+    const currentPassword = typeof req.body?.currentPassword === 'string' ? req.body.currentPassword : '';
+    if (!currentPassword) {
+      return res.status(400).json({ error: 'Current password is required to delete your account.' });
+    }
+
+    const usn = req.user.usn;
+    let studentAuth = null;
+    if (USE_POSTGRES) {
+      try {
+        studentAuth = await getStudentAuthPg(usn);
+      } catch (err) {
+        console.error('[AUTH] PG student lookup failed:', err.message);
+      }
+    }
+    if (!studentAuth) studentAuth = STUDENT_USERS.get(usn) || null;
+    if (!studentAuth || !verifyPassword(currentPassword, studentAuth.passwordHash)) {
+      return res.status(401).json({ error: 'Incorrect password. Account deletion cancelled.' });
+    }
+
+    if (USE_POSTGRES) {
+      await deleteStudentAuthPg(usn);
+    }
+    STUDENT_USERS.delete(usn);
+
+    await executeMutation((db) => {
+      // Remove personal profile & notifications; anonymize historical audit/gate records for institutional integrity
+      if (db.profiles && db.profiles[usn]) {
+        delete db.profiles[usn];
+      }
+      if (db.profile && String(db.profile.usn).toUpperCase() === usn) {
+        db.profile = { ...db.profile, name: 'Deleted Account', mail: '', contactNumber: '', guardianContact: '', avatarUri: null };
+      }
+      if (Array.isArray(db.students)) {
+        db.students = db.students.filter((s) => String(s.usn).toUpperCase() !== usn);
+      }
+      if (Array.isArray(db.notifications)) {
+        db.notifications = db.notifications.filter((n) => String(n.usn || '').toUpperCase() !== usn);
+      }
+      for (const collection of [db.outings, db.leaves, db.gateLogs, db.aoPetitions, db.vehicleBookings, db.messRatings]) {
+        if (!Array.isArray(collection)) continue;
+        collection.forEach((rec) => {
+          if (String(rec.usn || '').toUpperCase() === usn) {
+            rec.studentName = 'Deleted Student';
+            if ('contactNumber' in rec) rec.contactNumber = '';
+            if ('emergencyContact' in rec) rec.emergencyContact = '';
+          }
+        });
+      }
+
+      appendAuditLog(db, {
+        actor: usn,
+        role: 'Student',
+        action: 'STUDENT_ACCOUNT_DELETED',
+        targetType: 'student',
+        targetId: usn,
+        outcome: 'SUCCESS',
+        ip,
+        details: 'Student auth removed and personal contact data anonymized.',
+      });
+    });
+
+    revokeToken(req.user);
+    res.json({ success: true, message: 'Your account has been permanently deleted.' });
+  })
+);
+
 app.get('/api/auth/me', requireAuth, (req, res) => {
   if (req.user.role === 'Student') {
     const student = STUDENT_USERS.get(req.user.usn);
@@ -463,7 +759,7 @@ app.post(
   asyncHandler(async (req, res) => {
     const token = extractBearerToken(req);
     const payload = token ? verifyToken(token) : null;
-    if (payload) {
+    if (payload && !(await isTokenRevokedAsync(payload))) {
       revokeToken(payload);
       await executeMutation((db) => {
         appendAuditLog(db, {
@@ -493,7 +789,8 @@ app.get('/api/admin/integrity', requireAuth, requireRole('AO'), asyncHandler(asy
 // =========================================================
 // 3. USER PROFILE (Authenticated & Scoped to Token USN)
 // =========================================================
-app.get('/api/profile', requireAuth, asyncHandler(async (req, res) => {
+// Guard is intentionally blocked from viewing full student profiles/academics
+app.get('/api/profile', requireAuth, requireRole('Student', 'AO', 'Warden', 'SWO', 'HOD'), asyncHandler(async (req, res) => {
   const db = await readDbAsync();
   const targetUsn = resolveScopedUsn(req, req.query.usn);
   if (!targetUsn) {
@@ -1024,7 +1321,7 @@ app.put(
 // =========================================================
 // 6. NOTIFICATIONS (Authenticated & Scoped)
 // =========================================================
-app.get('/api/notifications', requireAuth, asyncHandler(async (req, res) => {
+app.get('/api/notifications', requireAuth, requireRole('Student', 'AO', 'Warden', 'SWO', 'HOD'), asyncHandler(async (req, res) => {
   const db = await readDbAsync();
   const targetUsn = resolveScopedUsn(req, req.query.usn);
   if (req.user.role === 'Student') {
@@ -1059,7 +1356,7 @@ app.put(
 // =========================================================
 // 7. GRIEVANCES (Authenticated & Scoped)
 // =========================================================
-app.get('/api/grievances', requireAuth, asyncHandler(async (req, res) => {
+app.get('/api/grievances', requireAuth, requireRole('Student', 'AO', 'Warden', 'SWO', 'HOD'), asyncHandler(async (req, res) => {
   const db = await readDbAsync();
   if (req.user.role === 'Student') {
     return res.json(
@@ -1109,7 +1406,7 @@ app.post(
 // =========================================================
 // 8. MESS FOOD RATINGS (Authenticated)
 // =========================================================
-app.get('/api/mess/ratings', requireAuth, asyncHandler(async (req, res) => {
+app.get('/api/mess/ratings', requireAuth, requireRole('Student', 'AO', 'Warden', 'SWO', 'HOD'), asyncHandler(async (req, res) => {
   const db = await readDbAsync();
   if (req.user.role === 'Student') {
     return res.json(
@@ -1847,7 +2144,7 @@ app.put(
 // =========================================================
 // 13. HOD ACADEMICS & ATTENDANCE (Authenticated Read | HOD/AO Write)
 // =========================================================
-app.get('/api/academics', requireAuth, asyncHandler(async (req, res) => {
+app.get('/api/academics', requireAuth, requireRole('Student', 'AO', 'Warden', 'SWO', 'HOD'), asyncHandler(async (req, res) => {
   const db = await readDbAsync();
   res.json(db.academics || []);
 }));
@@ -2033,7 +2330,7 @@ app.get('/api/admin/students', anyAdmin, asyncHandler(async (req, res) => {
 // =========================================================
 // 16. VEHICLE BOOKINGS (Authenticated & Scoped)
 // =========================================================
-app.get('/api/vehicle-bookings', requireAuth, asyncHandler(async (req, res) => {
+app.get('/api/vehicle-bookings', requireAuth, requireRole('Student', 'AO', 'Warden', 'SWO', 'HOD'), asyncHandler(async (req, res) => {
   const db = await readDbAsync();
   if (req.user.role === 'Student') {
     return res.json(

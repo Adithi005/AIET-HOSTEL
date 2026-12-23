@@ -40,12 +40,16 @@ import {
   Trash2,
   X,
   Upload,
+  Key,
+  LogOut,
 } from 'lucide-react-native';
 import { Header } from '../components/Header';
 import { colors } from '../theme/colors';
 import { ANDROID_INPUT_FIX, ICON_HIT_SLOP, KBV_BEHAVIOR, MONO_FONT } from '../theme/layout';
 import { UserProfile } from '../types';
 import { StorageService } from '../services/storage';
+import { api } from '../services/api';
+import { SecureSessionService } from '../services/secureSession';
 
 export const ProfileScreen: React.FC<{ navigation: any }> = ({ navigation }) => {
   const [profile, setProfile] = useState<UserProfile | null>(null);
@@ -76,6 +80,20 @@ export const ProfileScreen: React.FC<{ navigation: any }> = ({ navigation }) => 
   }, []);
 
   const [isUploadingPhoto, setIsUploadingPhoto] = useState(false);
+
+  // Account security modals (Change Password / Sign Out / Delete Account)
+  const [showChangePasswordModal, setShowChangePasswordModal] = useState(false);
+  const [currentPassword, setCurrentPassword] = useState('');
+  const [newPassword, setNewPassword] = useState('');
+  const [confirmNewPassword, setConfirmNewPassword] = useState('');
+  const [passwordBusy, setPasswordBusy] = useState(false);
+  const [passwordError, setPasswordError] = useState('');
+
+  const [showDeleteModal, setShowDeleteModal] = useState(false);
+  const [deletePassword, setDeletePassword] = useState('');
+  const [deleteConfirmText, setDeleteConfirmText] = useState('');
+  const [deleteBusy, setDeleteBusy] = useState(false);
+  const [deleteError, setDeleteError] = useState('');
 
   const applyNewAvatar = async (newUri: string | undefined) => {
     try {
@@ -207,6 +225,78 @@ export const ProfileScreen: React.FC<{ navigation: any }> = ({ navigation }) => 
       'Student requested new hardware re-binding'
     );
     Alert.alert('Request Submitted to Admin', res.message);
+  };
+
+  const handleChangePasswordSubmit = async () => {
+    setPasswordError('');
+    if (!currentPassword || !newPassword) {
+      setPasswordError('Please fill in your current and new passwords.');
+      return;
+    }
+    if (newPassword.length < 8 || !/[A-Za-z]/.test(newPassword) || !/\d/.test(newPassword)) {
+      setPasswordError('New password must be at least 8 characters and contain both letters and numbers.');
+      return;
+    }
+    if (newPassword !== confirmNewPassword) {
+      setPasswordError('New password and confirmation do not match.');
+      return;
+    }
+    setPasswordBusy(true);
+    try {
+      const res = await api.studentChangePassword(currentPassword, newPassword);
+      if (!res.ok) {
+        setPasswordError(res.error || 'Could not update password.');
+        return;
+      }
+      setShowChangePasswordModal(false);
+      setCurrentPassword('');
+      setNewPassword('');
+      setConfirmNewPassword('');
+      Alert.alert('Password Updated', 'Your account password has been changed securely.');
+    } finally {
+      setPasswordBusy(false);
+    }
+  };
+
+  const handleSignOut = () => {
+    Alert.alert('Sign Out', 'Are you sure you want to sign out of your student account?', [
+      { text: 'Cancel', style: 'cancel' },
+      {
+        text: 'Sign Out',
+        style: 'destructive',
+        onPress: async () => {
+          await api.studentLogout();
+          SecureSessionService.notifyStudentUnauthorized();
+        },
+      },
+    ]);
+  };
+
+  const handleDeleteAccountSubmit = async () => {
+    setDeleteError('');
+    if (deleteConfirmText.trim().toUpperCase() !== 'DELETE') {
+      setDeleteError('Type DELETE in uppercase to confirm permanent account removal.');
+      return;
+    }
+    if (!deletePassword) {
+      setDeleteError('Enter your current password to verify your identity.');
+      return;
+    }
+    setDeleteBusy(true);
+    try {
+      const res = await api.studentDeleteAccount(deletePassword);
+      if (!res.ok) {
+        setDeleteError(res.error || 'Unable to delete account.');
+        return;
+      }
+      setShowDeleteModal(false);
+      setDeletePassword('');
+      setDeleteConfirmText('');
+      Alert.alert('Account Deleted', 'Your account has been permanently removed and personal contact data anonymized.');
+      SecureSessionService.notifyStudentUnauthorized();
+    } finally {
+      setDeleteBusy(false);
+    }
   };
 
   return (
@@ -540,11 +630,54 @@ export const ProfileScreen: React.FC<{ navigation: any }> = ({ navigation }) => 
                 <Shield size={18} color="#4F46E5" />
               </View>
               <View style={{ flex: 1, minWidth: 0 }}>
-                <Text style={styles.portalShortcutTitle}>Admin & Warden Desks (Testing Portal)</Text>
-                <Text style={styles.portalShortcutSub}>Warden, SWO, HOD & AO management dashboards for leave approvals and operations</Text>
+                <Text style={styles.portalShortcutTitle}>Staff & Guard Desks Portal</Text>
+                <Text style={styles.portalShortcutSub}>Guard, Warden, SWO, HOD & AO dashboards for gate checks, leave approvals, and operations</Text>
               </View>
             </View>
             <ChevronRight size={16} color={colors.textSecondary} />
+          </TouchableOpacity>
+        </View>
+
+        {/* Account Security & Lifecycle (Play Store compliant) */}
+        <View style={styles.sectionCard}>
+          <Text style={styles.sectionHeading}>ACCOUNT & SECURITY</Text>
+
+          <TouchableOpacity
+            style={styles.accountActionBtn}
+            onPress={() => {
+              setPasswordError('');
+              setShowChangePasswordModal(true);
+            }}
+            activeOpacity={0.82}
+          >
+            <Key size={16} color={colors.primary} />
+            <Text style={styles.accountActionBtnText}>Change Account Password</Text>
+            <ChevronRight size={15} color={colors.textSecondary} />
+          </TouchableOpacity>
+
+          <TouchableOpacity
+            style={styles.accountActionBtn}
+            onPress={handleSignOut}
+            activeOpacity={0.82}
+          >
+            <LogOut size={16} color="#D97706" />
+            <Text style={[styles.accountActionBtnText, { color: '#B45309' }]}>Sign Out</Text>
+            <ChevronRight size={15} color={colors.textSecondary} />
+          </TouchableOpacity>
+
+          <TouchableOpacity
+            style={[styles.accountActionBtn, styles.accountDeleteBtn]}
+            onPress={() => {
+              setDeleteError('');
+              setDeletePassword('');
+              setDeleteConfirmText('');
+              setShowDeleteModal(true);
+            }}
+            activeOpacity={0.82}
+          >
+            <Trash2 size={16} color="#DC2626" />
+            <Text style={[styles.accountActionBtnText, { color: '#DC2626' }]}>Delete Account Permanently</Text>
+            <ChevronRight size={15} color="#DC2626" />
           </TouchableOpacity>
         </View>
 
@@ -556,6 +689,129 @@ export const ProfileScreen: React.FC<{ navigation: any }> = ({ navigation }) => 
         </View>
         </ScrollView>
       </KeyboardAvoidingView>
+
+      {/* Change Password Modal */}
+      <Modal
+        visible={showChangePasswordModal}
+        transparent
+        animationType="fade"
+        onRequestClose={() => setShowChangePasswordModal(false)}
+      >
+        <KeyboardAvoidingView behavior={KBV_BEHAVIOR} style={styles.secModalOverlay}>
+          <View style={styles.secModalCard}>
+            <View style={styles.secModalHeader}>
+              <Text style={styles.secModalTitle}>Change Password</Text>
+              <TouchableOpacity onPress={() => setShowChangePasswordModal(false)} hitSlop={ICON_HIT_SLOP}>
+                <X size={20} color={colors.textSecondary} />
+              </TouchableOpacity>
+            </View>
+            <Text style={styles.fieldLabel}>Current Password</Text>
+            <View style={[styles.inputContainer, { marginBottom: 10 }]}>
+              <Key size={15} color={colors.textSecondary} />
+              <TextInput
+                style={styles.inputField}
+                value={currentPassword}
+                onChangeText={setCurrentPassword}
+                secureTextEntry
+                autoCapitalize="none"
+                placeholder="Enter current password"
+              />
+            </View>
+            <Text style={styles.fieldLabel}>New Password</Text>
+            <View style={[styles.inputContainer, { marginBottom: 10 }]}>
+              <Key size={15} color={colors.textSecondary} />
+              <TextInput
+                style={styles.inputField}
+                value={newPassword}
+                onChangeText={setNewPassword}
+                secureTextEntry
+                autoCapitalize="none"
+                placeholder="Min 8 chars, letter + number"
+              />
+            </View>
+            <Text style={styles.fieldLabel}>Confirm New Password</Text>
+            <View style={[styles.inputContainer, { marginBottom: 10 }]}>
+              <Key size={15} color={colors.textSecondary} />
+              <TextInput
+                style={styles.inputField}
+                value={confirmNewPassword}
+                onChangeText={setConfirmNewPassword}
+                secureTextEntry
+                autoCapitalize="none"
+                placeholder="Re-enter new password"
+              />
+            </View>
+            {!!passwordError && <Text style={styles.secModalError}>{passwordError}</Text>}
+            <TouchableOpacity
+              style={[styles.saveBtn, passwordBusy && { opacity: 0.7 }]}
+              onPress={handleChangePasswordSubmit}
+              disabled={passwordBusy}
+            >
+              {passwordBusy ? (
+                <ActivityIndicator size="small" color="#FFFFFF" />
+              ) : (
+                <Text style={styles.saveBtnText}>Update Password</Text>
+              )}
+            </TouchableOpacity>
+          </View>
+        </KeyboardAvoidingView>
+      </Modal>
+
+      {/* Delete Account Confirmation Modal */}
+      <Modal
+        visible={showDeleteModal}
+        transparent
+        animationType="fade"
+        onRequestClose={() => setShowDeleteModal(false)}
+      >
+        <KeyboardAvoidingView behavior={KBV_BEHAVIOR} style={styles.secModalOverlay}>
+          <View style={styles.secModalCard}>
+            <View style={styles.secModalHeader}>
+              <Text style={[styles.secModalTitle, { color: '#DC2626' }]}>Delete Account</Text>
+              <TouchableOpacity onPress={() => setShowDeleteModal(false)} hitSlop={ICON_HIT_SLOP}>
+                <X size={20} color={colors.textSecondary} />
+              </TouchableOpacity>
+            </View>
+            <Text style={styles.secModalWarnText}>
+              This permanently removes your login credentials and profile, and anonymizes your personal contact details from historical records. Institutional gate records may be retained anonymized for audit compliance.
+            </Text>
+            <Text style={styles.fieldLabel}>Type DELETE to confirm</Text>
+            <View style={[styles.inputContainer, { marginBottom: 10 }]}>
+              <TextInput
+                style={styles.inputField}
+                value={deleteConfirmText}
+                onChangeText={setDeleteConfirmText}
+                autoCapitalize="characters"
+                placeholder="DELETE"
+              />
+            </View>
+            <Text style={styles.fieldLabel}>Current Password</Text>
+            <View style={[styles.inputContainer, { marginBottom: 10 }]}>
+              <Key size={15} color={colors.textSecondary} />
+              <TextInput
+                style={styles.inputField}
+                value={deletePassword}
+                onChangeText={setDeletePassword}
+                secureTextEntry
+                autoCapitalize="none"
+                placeholder="Enter current password"
+              />
+            </View>
+            {!!deleteError && <Text style={styles.secModalError}>{deleteError}</Text>}
+            <TouchableOpacity
+              style={[styles.saveBtn, { backgroundColor: '#DC2626' }, deleteBusy && { opacity: 0.7 }]}
+              onPress={handleDeleteAccountSubmit}
+              disabled={deleteBusy}
+            >
+              {deleteBusy ? (
+                <ActivityIndicator size="small" color="#FFFFFF" />
+              ) : (
+                <Text style={styles.saveBtnText}>Permanently Delete Account</Text>
+              )}
+            </TouchableOpacity>
+          </View>
+        </KeyboardAvoidingView>
+      </Modal>
     </View>
   );
 };
@@ -1025,5 +1281,68 @@ const styles = StyleSheet.create({
     fontSize: 11,
     fontWeight: '700',
     color: '#DC2626',
+  },
+  accountActionBtn: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 10,
+    backgroundColor: '#F8FAFC',
+    borderWidth: 1,
+    borderColor: colors.border,
+    borderRadius: 10,
+    paddingHorizontal: 14,
+    paddingVertical: 12,
+    marginBottom: 8,
+  },
+  accountDeleteBtn: {
+    backgroundColor: '#FEF2F2',
+    borderColor: '#FECACA',
+    marginBottom: 0,
+  },
+  accountActionBtnText: {
+    flex: 1,
+    fontSize: 13,
+    fontWeight: '700',
+    color: colors.text,
+  },
+  secModalOverlay: {
+    flex: 1,
+    backgroundColor: 'rgba(15, 23, 42, 0.55)',
+    justifyContent: 'center',
+    alignItems: 'center',
+    padding: 20,
+  },
+  secModalCard: {
+    width: '100%',
+    maxWidth: 420,
+    backgroundColor: '#FFFFFF',
+    borderRadius: 16,
+    padding: 20,
+  },
+  secModalHeader: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    marginBottom: 12,
+  },
+  secModalTitle: {
+    fontSize: 17,
+    fontWeight: '800',
+    color: colors.text,
+  },
+  secModalWarnText: {
+    fontSize: 12,
+    color: '#7F1D1D',
+    backgroundColor: '#FEF2F2',
+    borderRadius: 8,
+    padding: 10,
+    lineHeight: 17,
+    marginBottom: 12,
+  },
+  secModalError: {
+    fontSize: 12,
+    fontWeight: '600',
+    color: '#DC2626',
+    marginBottom: 8,
   },
 });
