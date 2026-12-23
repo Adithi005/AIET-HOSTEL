@@ -251,7 +251,8 @@ const styles = StyleSheet.create({
     backgroundColor: 'rgba(15, 23, 42, 0.7)',
     justifyContent: 'center',
     alignItems: 'center',
-    padding: 18,
+    paddingHorizontal: 16,
+    paddingVertical: 24,
   },
   modalContentSmall: {
     backgroundColor: '#FFFFFF',
@@ -268,9 +269,10 @@ const styles = StyleSheet.create({
   },
   modalHeader: {
     flexDirection: 'row',
+    flexWrap: 'wrap',
     justifyContent: 'space-between',
     alignItems: 'center',
-    paddingHorizontal: 16,
+    paddingHorizontal: 14,
     paddingTop: 14,
     paddingBottom: 12,
     borderBottomWidth: 1,
@@ -280,7 +282,7 @@ const styles = StyleSheet.create({
   },
   headerLeft: {
     flex: 1,
-    minWidth: 0,
+    minWidth: 120,
   },
   passTypeTitle: {
     fontSize: 13,
@@ -420,13 +422,15 @@ const styles = StyleSheet.create({
     fontSize: 9,
     fontWeight: '800',
     color: '#2563EB',
-    letterSpacing: 0.5,
+    letterSpacing: 0.4,
+    flexShrink: 1,
   },
   timingColHeaderIn: {
     fontSize: 9,
     fontWeight: '800',
     color: '#DC2626',
-    letterSpacing: 0.5,
+    letterSpacing: 0.4,
+    flexShrink: 1,
   },
   timingDateSimple: {
     fontSize: 12,
@@ -489,11 +493,15 @@ const styles = StyleSheet.create({
     color: '#FFFFFF',
     fontSize: 13,
     fontWeight: '700',
+    flexShrink: 1,
+    textAlign: 'center',
   },
   gateActionBtnLockedText: {
     color: '#B45309',
     fontSize: 12,
     fontWeight: '700',
+    flexShrink: 1,
+    textAlign: 'center',
   },
   completedBadge: {
     flexDirection: 'row',
@@ -501,6 +509,7 @@ const styles = StyleSheet.create({
     justifyContent: 'center',
     backgroundColor: '#ECFDF5',
     paddingVertical: 10,
+    paddingHorizontal: 10,
     borderRadius: 10,
     gap: 6,
   },
@@ -508,5 +517,7 @@ const styles = StyleSheet.create({
     color: '#059669',
     fontSize: 12,
     fontWeight: '700',
+    flexShrink: 1,
+    textAlign: 'center',
   },
 });

@@ -35,7 +35,7 @@ import {
 import { Header } from '../components/Header';
 import { BottomSheetWrapper } from '../components/BottomSheetWrapper';
 import { colors } from '../theme/colors';
-import { ICON_HIT_SLOP } from '../theme/layout';
+import { ANDROID_INPUT_FIX, ICON_HIT_SLOP } from '../theme/layout';
 import { UserProfile, SemesterRecord, StudentDocument, AoPetitionType, AoStudentPetition } from '../types';
 import { StorageService } from '../services/storage';
 
@@ -928,7 +928,7 @@ export const DocumentScreen: React.FC<{ navigation: any }> = ({ navigation }) =>
               <View style={{ marginTop: 10 }}>
                 <Text style={styles.modalFieldLabel}>STATEMENT / JUSTIFICATION TO ADMINISTRATIVE OFFICER *</Text>
                 <TextInput
-                  style={[styles.modalInput, { height: 75, textAlignVertical: 'top' }]}
+                  style={[styles.modalInput, { height: 84, paddingVertical: 10, textAlignVertical: 'top' }]}
                   value={petitionReason}
                   onChangeText={setPetitionReason}
                   placeholder="Detail why you are requesting this concession or certificate..."
@@ -1133,8 +1133,10 @@ const styles = StyleSheet.create({
   },
   semOverviewTop: {
     flexDirection: 'row',
+    flexWrap: 'wrap',
     justifyContent: 'space-between',
     alignItems: 'center',
+    gap: 8,
     paddingBottom: 12,
     borderBottomWidth: 1,
     borderBottomColor: colors.border,
@@ -1213,8 +1215,10 @@ const styles = StyleSheet.create({
   },
   subjectHeader: {
     flexDirection: 'row',
+    flexWrap: 'wrap',
     justifyContent: 'space-between',
     alignItems: 'flex-start',
+    gap: 8,
     marginBottom: 10,
   },
   subjCode: {
@@ -1330,8 +1334,10 @@ const styles = StyleSheet.create({
   },
   docCardTop: {
     flexDirection: 'row',
+    flexWrap: 'wrap',
     justifyContent: 'space-between',
     alignItems: 'center',
+    gap: 8,
     marginBottom: 10,
   },
   docIconBox: {
@@ -1341,6 +1347,7 @@ const styles = StyleSheet.create({
     backgroundColor: colors.primarySubtle,
     alignItems: 'center',
     justifyContent: 'center',
+    flexShrink: 0,
   },
   categoryTag: {
     backgroundColor: colors.background,
@@ -1368,8 +1375,10 @@ const styles = StyleSheet.create({
   },
   docFooter: {
     flexDirection: 'row',
+    flexWrap: 'wrap',
     justifyContent: 'space-between',
     alignItems: 'center',
+    gap: 6,
     paddingTop: 8,
     borderTopWidth: 1,
     borderTopColor: colors.border,
@@ -1404,7 +1413,8 @@ const styles = StyleSheet.create({
     flexDirection: 'row',
     justifyContent: 'space-between',
     alignItems: 'center',
-    paddingHorizontal: 20,
+    gap: 10,
+    paddingHorizontal: 18,
     paddingTop: 18,
     paddingBottom: 12,
     borderBottomWidth: 1,
@@ -1414,6 +1424,8 @@ const styles = StyleSheet.create({
     fontSize: 16,
     fontWeight: '700',
     color: colors.text,
+    flex: 1,
+    minWidth: 0,
   },
   modalFieldLabel: {
     fontSize: 12,
@@ -1426,10 +1438,13 @@ const styles = StyleSheet.create({
     borderWidth: 1,
     borderColor: colors.border,
     borderRadius: 10,
-    padding: 10,
+    paddingHorizontal: 12,
+    paddingVertical: 10,
+    minHeight: 42,
     fontSize: 13,
     color: colors.text,
     marginBottom: 14,
+    ...ANDROID_INPUT_FIX,
   },
   modalCatRow: {
     flexDirection: 'row',

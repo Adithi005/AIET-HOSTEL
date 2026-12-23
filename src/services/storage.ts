@@ -1,4 +1,6 @@
-import AsyncStorage from '@react-native-async-storage/async-storage';
+import { SecureStorage, SchemaValidators } from './secureStorage';
+import { SecureSessionService } from './secureSession';
+import { secureRandomDigits, generateUUID } from '../utils/security';
 import { api } from './api';
 import {
   UserProfile,
@@ -1681,12 +1683,12 @@ export const StorageService = {
     try {
       const serverProfile = await api.getProfile();
       if (serverProfile && serverProfile.usn) {
-        await AsyncStorage.setItem(STORAGE_KEYS.PROFILE, JSON.stringify(serverProfile));
+        await SecureStorage.setItem(STORAGE_KEYS.PROFILE, serverProfile, SchemaValidators.isProfile as any);
         return serverProfile;
       }
-      const data = await AsyncStorage.getItem(STORAGE_KEYS.PROFILE);
-      if (data) return JSON.parse(data);
-      await AsyncStorage.setItem(STORAGE_KEYS.PROFILE, JSON.stringify(INITIAL_USER_PROFILE));
+      const data = await SecureStorage.getItem<UserProfile>(STORAGE_KEYS.PROFILE, SchemaValidators.isProfile as any);
+      if (data) return data;
+      await SecureStorage.setItem(STORAGE_KEYS.PROFILE, INITIAL_USER_PROFILE, SchemaValidators.isProfile as any);
       return INITIAL_USER_PROFILE;
     } catch {
       return INITIAL_USER_PROFILE;
@@ -1694,7 +1696,7 @@ export const StorageService = {
   },
 
   async updateProfile(profile: UserProfile): Promise<void> {
-    await AsyncStorage.setItem(STORAGE_KEYS.PROFILE, JSON.stringify(profile));
+    await SecureStorage.setItem(STORAGE_KEYS.PROFILE, profile, SchemaValidators.isProfile as any);
     api.updateProfile(profile).catch(() => {});
   },
 
@@ -1702,12 +1704,12 @@ export const StorageService = {
     try {
       const serverAcademics = await api.getAcademics().catch(() => null);
       if (serverAcademics && Array.isArray(serverAcademics) && serverAcademics.length > 0) {
-        await AsyncStorage.setItem(STORAGE_KEYS.ACADEMICS, JSON.stringify(serverAcademics));
+        await SecureStorage.setItem(STORAGE_KEYS.ACADEMICS, serverAcademics);
         return serverAcademics;
       }
-      const data = await AsyncStorage.getItem(STORAGE_KEYS.ACADEMICS);
-      if (data) return JSON.parse(data);
-      await AsyncStorage.setItem(STORAGE_KEYS.ACADEMICS, JSON.stringify(INITIAL_4YEAR_ACADEMICS));
+      const data = await SecureStorage.getItem<any>(STORAGE_KEYS.ACADEMICS, SchemaValidators.isArray as any);
+      if (data) return data;
+      await SecureStorage.setItem(STORAGE_KEYS.ACADEMICS, INITIAL_4YEAR_ACADEMICS);
       return INITIAL_4YEAR_ACADEMICS;
     } catch {
       return INITIAL_4YEAR_ACADEMICS;
@@ -1719,13 +1721,13 @@ export const StorageService = {
       const profile = await this.getProfile();
       const serverLeaves = await api.getLeaves(profile.usn);
       if (serverLeaves && Array.isArray(serverLeaves) && serverLeaves.length > 0) {
-        await AsyncStorage.setItem(STORAGE_KEYS.LEAVES, JSON.stringify(serverLeaves));
+        await SecureStorage.setItem(STORAGE_KEYS.LEAVES, serverLeaves);
         return serverLeaves;
       }
-      const data = await AsyncStorage.getItem(STORAGE_KEYS.LEAVES);
-      const all: LeaveApplication[] = data ? JSON.parse(data) : INITIAL_MY_LEAVES;
-      if (!data) {
-        await AsyncStorage.setItem(STORAGE_KEYS.LEAVES, JSON.stringify(INITIAL_MY_LEAVES));
+      const storedLeaves = await SecureStorage.getItem<LeaveApplication[]>(STORAGE_KEYS.LEAVES, SchemaValidators.isArray as any);
+      const all: LeaveApplication[] = storedLeaves ?? INITIAL_MY_LEAVES;
+      if (!storedLeaves) {
+        await SecureStorage.setItem(STORAGE_KEYS.LEAVES, INITIAL_MY_LEAVES);
       }
       return all.filter((l) => l.usn === profile.usn);
     } catch {
@@ -1787,7 +1789,7 @@ export const StorageService = {
     const isAutoApproved = isGoingHome || isGovtHoliday;
     const now = new Date().toISOString().replace('T', ' ').substring(0, 16);
     const autoGateToken = isAutoApproved
-      ? (isGovtHoliday ? `TK-HP-${Math.floor(10000 + Math.random() * 90000)}` : `TK-${Math.floor(10000 + Math.random() * 90000)}`)
+      ? (isGovtHoliday ? `TK-HP-${secureRandomDigits(5)}` : `TK-${secureRandomDigits(5)}`)
       : undefined;
 
     // Approver determination:
@@ -1823,7 +1825,7 @@ export const StorageService = {
       : steps;
 
     const newId = `LV-${1000 + currentLeaves.length + 1}`;
-    const uniqueSuffix = Math.floor(10000 + Math.random() * 90000);
+    const uniqueSuffix = secureRandomDigits(5);
     const regId = `REG-LV-${profile.usn}-${uniqueSuffix}`;
     const barcode = `*${regId}*`;
     const studentBarcode = this.getStudentBarcode(profile.usn);
@@ -1867,8 +1869,8 @@ export const StorageService = {
     const newCount = profile.leavesCount + chargedDays;
     const updatedProfile = { ...profile, leavesCount: newCount };
 
-    await AsyncStorage.setItem(STORAGE_KEYS.LEAVES, JSON.stringify(updatedLeaves));
-    await AsyncStorage.setItem(STORAGE_KEYS.PROFILE, JSON.stringify(updatedProfile));
+    await SecureStorage.setItem(STORAGE_KEYS.LEAVES, updatedLeaves);
+    await SecureStorage.setItem(STORAGE_KEYS.PROFILE, updatedProfile, SchemaValidators.isProfile as any);
 
     // Sync with backend API
     api.applyLeave(newLeave).catch(() => {});
@@ -1876,7 +1878,7 @@ export const StorageService = {
     // Also add to public outpass board (strictly USN only!)
     const publicRoster = await this.getPublicOutpass();
     const newPublicItem = {
-      id: `OUT-${Math.floor(100 + Math.random() * 900)}`,
+      id: `OUT-${secureRandomDigits(3)}`,
       usn: profile.usn, // ONLY USN DISCLOSED!
       hostelBlock: profile.hostelBlock,
       leaveType: params.leaveType,
@@ -1885,16 +1887,16 @@ export const StorageService = {
       days: params.totalDays,
       status: isAutoApproved ? ('Approved' as const) : ('Under Review' as const),
     };
-    await AsyncStorage.setItem(STORAGE_KEYS.PUBLIC_OUTPASS, JSON.stringify([newPublicItem, ...publicRoster]));
+    await SecureStorage.setItem(STORAGE_KEYS.PUBLIC_OUTPASS, [newPublicItem, ...publicRoster]);
 
     return { leave: newLeave, updatedLeavesCount: newCount };
   },
 
   async getPublicOutpass() {
     try {
-      const data = await AsyncStorage.getItem(STORAGE_KEYS.PUBLIC_OUTPASS);
-      if (data) return JSON.parse(data);
-      await AsyncStorage.setItem(STORAGE_KEYS.PUBLIC_OUTPASS, JSON.stringify(INITIAL_PUBLIC_OUTPASS));
+      const data = await SecureStorage.getItem<any>(STORAGE_KEYS.PUBLIC_OUTPASS, SchemaValidators.isArray as any);
+      if (data) return data;
+      await SecureStorage.setItem(STORAGE_KEYS.PUBLIC_OUTPASS, INITIAL_PUBLIC_OUTPASS);
       return INITIAL_PUBLIC_OUTPASS;
     } catch {
       return INITIAL_PUBLIC_OUTPASS;
@@ -1903,9 +1905,8 @@ export const StorageService = {
 
   async getGrievances(): Promise<GrievanceTicket[]> {
     try {
-      const data = await AsyncStorage.getItem(STORAGE_KEYS.GRIEVANCES);
-      if (data) {
-        const parsed: GrievanceTicket[] = JSON.parse(data);
+      const parsed = await SecureStorage.getItem<GrievanceTicket[]>(STORAGE_KEYS.GRIEVANCES, SchemaValidators.isArray as any);
+      if (parsed) {
         let changed = false;
         const cleaned = parsed.map((t) => {
           if (t.photoUri && (t.photoUri.includes('unsplash.com') || t.photoUri.includes('photo-1581578731548') || t.photoUri.includes('photo-1584622650111'))) {
@@ -1916,11 +1917,11 @@ export const StorageService = {
           return t;
         });
         if (changed) {
-          await AsyncStorage.setItem(STORAGE_KEYS.GRIEVANCES, JSON.stringify(cleaned));
+          await SecureStorage.setItem(STORAGE_KEYS.GRIEVANCES, cleaned);
         }
         return cleaned;
       }
-      await AsyncStorage.setItem(STORAGE_KEYS.GRIEVANCES, JSON.stringify(INITIAL_GRIEVANCES));
+      await SecureStorage.setItem(STORAGE_KEYS.GRIEVANCES, INITIAL_GRIEVANCES);
       return INITIAL_GRIEVANCES;
     } catch {
       return INITIAL_GRIEVANCES;
@@ -1946,7 +1947,7 @@ export const StorageService = {
     }
 
     const updated = [newTicket, ...existing];
-    await AsyncStorage.setItem(STORAGE_KEYS.GRIEVANCES, JSON.stringify(updated));
+    await SecureStorage.setItem(STORAGE_KEYS.GRIEVANCES, updated);
     return newTicket;
   },
 
@@ -1954,7 +1955,7 @@ export const StorageService = {
     try {
       const serverRatings = await api.getMessRatings();
       if (serverRatings && serverRatings.length > 0) {
-        await AsyncStorage.setItem(STORAGE_KEYS.MESS_RATINGS, JSON.stringify(serverRatings));
+        await SecureStorage.setItem(STORAGE_KEYS.MESS_RATINGS, serverRatings);
         return serverRatings;
       }
     } catch {
@@ -1962,9 +1963,9 @@ export const StorageService = {
     }
 
     try {
-      const data = await AsyncStorage.getItem(STORAGE_KEYS.MESS_RATINGS);
-      if (data) return JSON.parse(data);
-      await AsyncStorage.setItem(STORAGE_KEYS.MESS_RATINGS, JSON.stringify(INITIAL_MESS_RATINGS));
+      const data = await SecureStorage.getItem<any>(STORAGE_KEYS.MESS_RATINGS, SchemaValidators.isArray as any);
+      if (data) return data;
+      await SecureStorage.setItem(STORAGE_KEYS.MESS_RATINGS, INITIAL_MESS_RATINGS);
       return INITIAL_MESS_RATINGS;
     } catch {
       return INITIAL_MESS_RATINGS;
@@ -1999,7 +2000,7 @@ export const StorageService = {
     }
 
     const updated = [newRating, ...existing];
-    await AsyncStorage.setItem(STORAGE_KEYS.MESS_RATINGS, JSON.stringify(updated));
+    await SecureStorage.setItem(STORAGE_KEYS.MESS_RATINGS, updated);
     return newRating;
   },
 
@@ -2009,9 +2010,9 @@ export const StorageService = {
 
   async getDocuments(): Promise<StudentDocument[]> {
     try {
-      const data = await AsyncStorage.getItem(STORAGE_KEYS.DOCUMENTS);
-      if (data) return JSON.parse(data);
-      await AsyncStorage.setItem(STORAGE_KEYS.DOCUMENTS, JSON.stringify(INITIAL_DOCUMENTS));
+      const data = await SecureStorage.getItem<any>(STORAGE_KEYS.DOCUMENTS, SchemaValidators.isArray as any);
+      if (data) return data;
+      await SecureStorage.setItem(STORAGE_KEYS.DOCUMENTS, INITIAL_DOCUMENTS);
       return INITIAL_DOCUMENTS;
     } catch {
       return INITIAL_DOCUMENTS;
@@ -2026,21 +2027,21 @@ export const StorageService = {
       uploadDate: new Date().toISOString().split('T')[0],
     };
     const updated = [newDoc, ...existing];
-    await AsyncStorage.setItem(STORAGE_KEYS.DOCUMENTS, JSON.stringify(updated));
+    await SecureStorage.setItem(STORAGE_KEYS.DOCUMENTS, updated);
     return newDoc;
   },
 
   async setLeaveCountForTesting(count: number): Promise<UserProfile> {
     const profile = await this.getProfile();
     const updated = { ...profile, leavesCount: count };
-    await AsyncStorage.setItem(STORAGE_KEYS.PROFILE, JSON.stringify(updated));
+    await SecureStorage.setItem(STORAGE_KEYS.PROFILE, updated, SchemaValidators.isProfile as any);
     return updated;
   },
 
   async approveLeave(leaveId: string): Promise<LeaveApplication | null> {
     const leaves = await this.getMyLeaves();
-    const token = `TK-${Math.floor(10000 + Math.random() * 90000)}`;
-    const fallbackRegId = `REG-LV-${Math.floor(10000 + Math.random() * 90000)}`;
+    const token = `TK-${secureRandomDigits(5)}`;
+    const fallbackRegId = `REG-LV-${secureRandomDigits(5)}`;
     const now = new Date().toISOString().replace('T', ' ').substring(0, 16);
     let target: LeaveApplication | null = null;
     const updated = leaves.map((l) => {
@@ -2058,7 +2059,7 @@ export const StorageService = {
       }
       return l;
     });
-    await AsyncStorage.setItem(STORAGE_KEYS.LEAVES, JSON.stringify(updated));
+    await SecureStorage.setItem(STORAGE_KEYS.LEAVES, updated);
     return target;
   },
 
@@ -2089,7 +2090,7 @@ export const StorageService = {
       extendedDays: (targetLeave.extendedDays || 0) + params.additionalDays,
       extensionReason: params.extensionReason,
       extensionStatus: 'Approved',
-      gateToken: targetLeave.gateToken || `TK-${Math.floor(10000 + Math.random() * 90000)}`,
+      gateToken: targetLeave.gateToken || `TK-${secureRandomDigits(5)}`,
       tokenGeneratedAt: new Date().toISOString().replace('T', ' ').substring(0, 16),
       medicalDocumentUri: params.medicalDocumentUri || targetLeave.medicalDocumentUri,
       medicalDocumentName: params.medicalDocumentName || targetLeave.medicalDocumentName,
@@ -2099,8 +2100,8 @@ export const StorageService = {
     const updatedLeaves = leaves.map((l) => (l.id === params.leaveId ? updatedLeave : l));
     const updatedProfile = { ...profile, leavesCount: newCumulativeLeaves };
 
-    await AsyncStorage.setItem(STORAGE_KEYS.LEAVES, JSON.stringify(updatedLeaves));
-    await AsyncStorage.setItem(STORAGE_KEYS.PROFILE, JSON.stringify(updatedProfile));
+    await SecureStorage.setItem(STORAGE_KEYS.LEAVES, updatedLeaves);
+    await SecureStorage.setItem(STORAGE_KEYS.PROFILE, updatedProfile, SchemaValidators.isProfile as any);
 
     return { leave: updatedLeave, updatedLeavesCount: newCumulativeLeaves };
   },
@@ -2120,7 +2121,7 @@ export const StorageService = {
           }
         : g
     );
-    await AsyncStorage.setItem(STORAGE_KEYS.GRIEVANCES, JSON.stringify(updated));
+    await SecureStorage.setItem(STORAGE_KEYS.GRIEVANCES, updated);
     return updated;
   },
 
@@ -2128,16 +2129,15 @@ export const StorageService = {
     try {
       const serverLeaves = await api.getAdminLeaves().catch(() => null);
       if (serverLeaves && Array.isArray(serverLeaves) && serverLeaves.length > 0) {
-        await AsyncStorage.setItem(STORAGE_KEYS.ADMIN_LEAVES, JSON.stringify(serverLeaves));
+        await SecureStorage.setItem(STORAGE_KEYS.ADMIN_LEAVES, serverLeaves);
         return serverLeaves;
       }
-      const stored = await AsyncStorage.getItem(STORAGE_KEYS.ADMIN_LEAVES);
-      let adminLeaves: LeaveApplication[] = stored ? JSON.parse(stored) : null;
+      let adminLeaves = await SecureStorage.getItem<LeaveApplication[]>(STORAGE_KEYS.ADMIN_LEAVES, SchemaValidators.isArray as any);
       const myLeaves = await this.getMyLeaves();
 
       if (!adminLeaves) {
         adminLeaves = [...myLeaves, ...SEED_ADMIN_LEAVES];
-        await AsyncStorage.setItem(STORAGE_KEYS.ADMIN_LEAVES, JSON.stringify(adminLeaves));
+        await SecureStorage.setItem(STORAGE_KEYS.ADMIN_LEAVES, adminLeaves);
       } else {
         // Sync any new myLeaves into adminLeaves if missing
         let hasNew = false;
@@ -2148,7 +2148,7 @@ export const StorageService = {
           }
         });
         if (hasNew) {
-          await AsyncStorage.setItem(STORAGE_KEYS.ADMIN_LEAVES, JSON.stringify(adminLeaves));
+          await SecureStorage.setItem(STORAGE_KEYS.ADMIN_LEAVES, adminLeaves);
         }
       }
       return adminLeaves;
@@ -2214,8 +2214,8 @@ export const StorageService = {
         params.role === 'HOD' ||
         l.requiredApprover === params.role;
 
-      const token = l.gateToken || `TK-${Math.floor(10000 + Math.random() * 90000)}`;
-      const fallbackRegId = l.registrationId || `REG-LV-${Math.floor(10000 + Math.random() * 90000)}`;
+      const token = l.gateToken || `TK-${secureRandomDigits(5)}`;
+      const fallbackRegId = l.registrationId || `REG-LV-${secureRandomDigits(5)}`;
 
       if (isApproved) {
         api.approveLeaveAdmin(params.leaveId, {
@@ -2236,7 +2236,7 @@ export const StorageService = {
       };
     });
 
-    await AsyncStorage.setItem(STORAGE_KEYS.ADMIN_LEAVES, JSON.stringify(updated));
+    await SecureStorage.setItem(STORAGE_KEYS.ADMIN_LEAVES, updated);
 
     try {
       const myLeaves = await this.getMyLeaves();
@@ -2244,7 +2244,7 @@ export const StorageService = {
         const found = updated.find((u) => u.id === ml.id);
         return found || ml;
       });
-      await AsyncStorage.setItem(STORAGE_KEYS.LEAVES, JSON.stringify(updatedMyLeaves));
+      await SecureStorage.setItem(STORAGE_KEYS.LEAVES, updatedMyLeaves);
     } catch {
       // ignore
     }
@@ -2290,12 +2290,12 @@ export const StorageService = {
     try {
       const serverLogs = await api.getHealthLogs().catch(() => null);
       if (serverLogs && Array.isArray(serverLogs) && serverLogs.length > 0) {
-        await AsyncStorage.setItem(STORAGE_KEYS.HEALTH_LOGS, JSON.stringify(serverLogs));
+        await SecureStorage.setItem(STORAGE_KEYS.HEALTH_LOGS, serverLogs);
         return serverLogs;
       }
-      const data = await AsyncStorage.getItem(STORAGE_KEYS.HEALTH_LOGS);
-      if (data) return JSON.parse(data);
-      await AsyncStorage.setItem(STORAGE_KEYS.HEALTH_LOGS, JSON.stringify(INITIAL_HEALTH_LOGS));
+      const data = await SecureStorage.getItem<any>(STORAGE_KEYS.HEALTH_LOGS, SchemaValidators.isArray as any);
+      if (data) return data;
+      await SecureStorage.setItem(STORAGE_KEYS.HEALTH_LOGS, INITIAL_HEALTH_LOGS);
       return INITIAL_HEALTH_LOGS;
     } catch {
       return INITIAL_HEALTH_LOGS;
@@ -2306,10 +2306,10 @@ export const StorageService = {
     const logs = await this.getHealthLogs();
     const newLog: HealthRoomLog = {
       ...entry,
-      id: `HLOG-${String(logs.length + 1).padStart(3, '0')}`,
+      id: `HLOG-${generateUUID()}`,
     };
     const updated = [newLog, ...logs];
-    await AsyncStorage.setItem(STORAGE_KEYS.HEALTH_LOGS, JSON.stringify(updated));
+    await SecureStorage.setItem(STORAGE_KEYS.HEALTH_LOGS, updated);
     api.addHealthLog(newLog).catch(() => {});
     return newLog;
   },
@@ -2330,7 +2330,7 @@ export const StorageService = {
       }
       return item;
     });
-    await AsyncStorage.setItem(STORAGE_KEYS.HEALTH_LOGS, JSON.stringify(updated));
+    await SecureStorage.setItem(STORAGE_KEYS.HEALTH_LOGS, updated);
     api.dischargeHealthLog(id, { checkOutTime: nowTime, remarks }).catch(() => {});
     return target;
   },
@@ -2345,7 +2345,7 @@ export const StorageService = {
       }
       return item;
     });
-    await AsyncStorage.setItem(STORAGE_KEYS.HEALTH_LOGS, JSON.stringify(updated));
+    await SecureStorage.setItem(STORAGE_KEYS.HEALTH_LOGS, updated);
     return target;
   },
 
@@ -2398,7 +2398,7 @@ export const StorageService = {
       return sem;
     });
 
-    await AsyncStorage.setItem(STORAGE_KEYS.ACADEMICS, JSON.stringify(updated));
+    await SecureStorage.setItem(STORAGE_KEYS.ACADEMICS, updated);
     api.updateAcademics(params).catch(() => {});
     return updated;
   },
@@ -2628,10 +2628,10 @@ export const StorageService = {
     if (profile.usn === usn) {
       const updated = {
         ...profile,
-        activeDeviceId: `DEV-NEW-${Math.floor(1000 + Math.random() * 9000)}`,
+        activeDeviceId: `DEV-NEW-${secureRandomDigits(4)}`,
         deviceModel: 'New Authorized Device (Device Binding Reset)',
       };
-      await AsyncStorage.setItem(STORAGE_KEYS.PROFILE, JSON.stringify(updated));
+      await SecureStorage.setItem(STORAGE_KEYS.PROFILE, updated, SchemaValidators.isProfile as any);
     }
   },
 
@@ -2663,12 +2663,12 @@ export const StorageService = {
     try {
       const remote = await api.getOutings();
       if (remote && Array.isArray(remote) && remote.length > 0) {
-        await AsyncStorage.setItem(STORAGE_KEYS.OUTINGS, JSON.stringify(remote));
+        await SecureStorage.setItem(STORAGE_KEYS.OUTINGS, remote);
         return remote;
       }
-      const data = await AsyncStorage.getItem(STORAGE_KEYS.OUTINGS);
-      if (data) return JSON.parse(data);
-      await AsyncStorage.setItem(STORAGE_KEYS.OUTINGS, JSON.stringify(INITIAL_OUTINGS));
+      const data = await SecureStorage.getItem<any>(STORAGE_KEYS.OUTINGS, SchemaValidators.isArray as any);
+      if (data) return data;
+      await SecureStorage.setItem(STORAGE_KEYS.OUTINGS, INITIAL_OUTINGS);
       return INITIAL_OUTINGS;
     } catch {
       return INITIAL_OUTINGS;
@@ -2717,9 +2717,9 @@ export const StorageService = {
     const graceCurfewTime = isHoliday ? CURFEW_CONFIG.HOLIDAY.graceEndTime : CURFEW_CONFIG.REGULAR.graceEndTime;
 
     const existing = await this.getOutings();
-    const tokenNumber = `OP-${Math.floor(10000 + Math.random() * 90000)}`;
-    const newId = `OUT-${Math.floor(1000 + Math.random() * 9000)}`;
-    const uniqueSuffix = Math.floor(10000 + Math.random() * 90000);
+    const tokenNumber = `OP-${secureRandomDigits(5)}`;
+    const newId = `OUT-${secureRandomDigits(4)}`;
+    const uniqueSuffix = secureRandomDigits(5);
     const regId = `REG-OUT-${profile.usn}-${uniqueSuffix}`;
     const barcode = `*${regId}*`;
     const studentBarcode = this.getStudentBarcode(profile.usn);
@@ -2754,7 +2754,7 @@ export const StorageService = {
     };
 
     const updated = [newOuting, ...existing];
-    await AsyncStorage.setItem(STORAGE_KEYS.OUTINGS, JSON.stringify(updated));
+    await SecureStorage.setItem(STORAGE_KEYS.OUTINGS, updated);
     await api.applyOuting(newOuting).catch(() => {});
     return newOuting;
   },
@@ -2789,9 +2789,9 @@ export const StorageService = {
     reason: string;
   }): Promise<LeaveApplication> {
     const profile = await this.getProfile();
-    const tokenNumber = `TK-HP-${Math.floor(10000 + Math.random() * 90000)}`;
-    const newId = `LV-HP-${Math.floor(1000 + Math.random() * 9000)}`;
-    const uniqueSuffix = Math.floor(10000 + Math.random() * 90000);
+    const tokenNumber = `TK-HP-${secureRandomDigits(5)}`;
+    const newId = `LV-HP-${secureRandomDigits(4)}`;
+    const uniqueSuffix = secureRandomDigits(5);
     const regId = `REG-LV-${profile.usn}-${uniqueSuffix}`;
     const barcode = `*${regId}*`;
     const studentBarcode = this.getStudentBarcode(profile.usn);
@@ -2834,12 +2834,12 @@ export const StorageService = {
 
     const existingLeaves = await this.getMyLeaves();
     const updated = [newLeave, ...existingLeaves];
-    await AsyncStorage.setItem(STORAGE_KEYS.LEAVES, JSON.stringify(updated));
+    await SecureStorage.setItem(STORAGE_KEYS.LEAVES, updated);
 
     // Also add to public outpass board (strictly USN only!)
     const publicRoster = await this.getPublicOutpass();
     const newPublicItem = {
-      id: `OUT-${Math.floor(100 + Math.random() * 900)}`,
+      id: `OUT-${secureRandomDigits(3)}`,
       usn: profile.usn,
       hostelBlock: profile.hostelBlock,
       leaveType: 'Home Visit',
@@ -2848,7 +2848,7 @@ export const StorageService = {
       days: params.totalDays,
       status: 'Approved' as const,
     };
-    await AsyncStorage.setItem(STORAGE_KEYS.PUBLIC_OUTPASS, JSON.stringify([newPublicItem, ...publicRoster]));
+    await SecureStorage.setItem(STORAGE_KEYS.PUBLIC_OUTPASS, [newPublicItem, ...publicRoster]);
 
     // Send notification to student
     await this.addNotification({
@@ -2896,7 +2896,7 @@ export const StorageService = {
       }
       return o;
     });
-    await AsyncStorage.setItem(STORAGE_KEYS.OUTINGS, JSON.stringify(updated));
+    await SecureStorage.setItem(STORAGE_KEYS.OUTINGS, updated);
     if (updatedTarget) {
       const tgt = updatedTarget as OutingApplication;
       await api.markOutingExit(outingId, gate, guard).catch(() => {});
@@ -2972,7 +2972,7 @@ export const StorageService = {
       }
       return o;
     });
-    await AsyncStorage.setItem(STORAGE_KEYS.OUTINGS, JSON.stringify(updated));
+    await SecureStorage.setItem(STORAGE_KEYS.OUTINGS, updated);
 
     if (updatedTarget) {
       const tgt = updatedTarget as OutingApplication;
@@ -3031,8 +3031,7 @@ export const StorageService = {
   },
 
   async markLeaveExited(leaveId: string, gate: string = 'Campus Main Gate 2', guard: string = 'Head Guard Somanna'): Promise<LeaveApplication | null> {
-    const rawLeaves = await AsyncStorage.getItem(STORAGE_KEYS.LEAVES);
-    const leaves: LeaveApplication[] = rawLeaves ? JSON.parse(rawLeaves) : INITIAL_MY_LEAVES;
+    const leaves: LeaveApplication[] = (await SecureStorage.getItem<LeaveApplication[]>(STORAGE_KEYS.LEAVES, SchemaValidators.isArray as any)) ?? INITIAL_MY_LEAVES;
     const now = new Date();
     const checkOutTimestamp = now.getTime();
     const exitTime = now.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
@@ -3063,7 +3062,7 @@ export const StorageService = {
       }
       return l;
     });
-    await AsyncStorage.setItem(STORAGE_KEYS.LEAVES, JSON.stringify(updated));
+    await SecureStorage.setItem(STORAGE_KEYS.LEAVES, updated);
     if (target) {
       const tgt = target as LeaveApplication;
       await this.recordGateLog({
@@ -3084,8 +3083,7 @@ export const StorageService = {
   },
 
   async markLeaveReturned(leaveId: string, gate: string = 'Campus Main Gate 2', guard: string = 'Head Guard Somanna'): Promise<LeaveApplication | null> {
-    const rawLeaves = await AsyncStorage.getItem(STORAGE_KEYS.LEAVES);
-    const leaves: LeaveApplication[] = rawLeaves ? JSON.parse(rawLeaves) : INITIAL_MY_LEAVES;
+    const leaves: LeaveApplication[] = (await SecureStorage.getItem<LeaveApplication[]>(STORAGE_KEYS.LEAVES, SchemaValidators.isArray as any)) ?? INITIAL_MY_LEAVES;
     const targetLeave = leaves.find((l) => l.id === leaveId);
     if (targetLeave) {
       const cooldown = this.getCheckInCooldown(targetLeave);
@@ -3122,7 +3120,7 @@ export const StorageService = {
       }
       return l;
     });
-    await AsyncStorage.setItem(STORAGE_KEYS.LEAVES, JSON.stringify(updated));
+    await SecureStorage.setItem(STORAGE_KEYS.LEAVES, updated);
     if (target) {
       const tgt = target as LeaveApplication;
       await this.recordGateLog({
@@ -3150,12 +3148,12 @@ export const StorageService = {
     try {
       const serverLogs = await api.getGateLogs().catch(() => null);
       if (serverLogs && Array.isArray(serverLogs) && serverLogs.length > 0) {
-        await AsyncStorage.setItem(STORAGE_KEYS.GATE_LOGS, JSON.stringify(serverLogs));
+        await SecureStorage.setItem(STORAGE_KEYS.GATE_LOGS, serverLogs);
         return serverLogs;
       }
-      const data = await AsyncStorage.getItem(STORAGE_KEYS.GATE_LOGS);
-      if (data) return JSON.parse(data);
-      await AsyncStorage.setItem(STORAGE_KEYS.GATE_LOGS, JSON.stringify(INITIAL_GATE_LOGS));
+      const data = await SecureStorage.getItem<any>(STORAGE_KEYS.GATE_LOGS, SchemaValidators.isArray as any);
+      if (data) return data;
+      await SecureStorage.setItem(STORAGE_KEYS.GATE_LOGS, INITIAL_GATE_LOGS);
       return INITIAL_GATE_LOGS;
     } catch {
       return INITIAL_GATE_LOGS;
@@ -3184,7 +3182,7 @@ export const StorageService = {
       ...entry,
     };
     const updated = [newLog, ...logs];
-    await AsyncStorage.setItem(STORAGE_KEYS.GATE_LOGS, JSON.stringify(updated));
+    await SecureStorage.setItem(STORAGE_KEYS.GATE_LOGS, updated);
     await api.recordGateLog(newLog).catch(() => {});
     return newLog;
   },
@@ -3633,8 +3631,7 @@ export const StorageService = {
   // ==========================================
   async getNotifications(usn?: string): Promise<StudentNotification[]> {
     try {
-      const data = await AsyncStorage.getItem(STORAGE_KEYS.NOTIFICATIONS);
-      const all: StudentNotification[] = data ? JSON.parse(data) : INITIAL_NOTIFICATIONS;
+      const all: StudentNotification[] = (await SecureStorage.getItem<StudentNotification[]>(STORAGE_KEYS.NOTIFICATIONS, SchemaValidators.isArray as any)) ?? INITIAL_NOTIFICATIONS;
       if (usn) {
         return all.filter((n) => n.usn.toUpperCase() === usn.toUpperCase());
       }
@@ -3655,7 +3652,7 @@ export const StorageService = {
       ...notif,
     };
     const updated = [newNotif, ...all];
-    await AsyncStorage.setItem(STORAGE_KEYS.NOTIFICATIONS, JSON.stringify(updated));
+    await SecureStorage.setItem(STORAGE_KEYS.NOTIFICATIONS, updated);
     return newNotif;
   },
 
@@ -3667,17 +3664,17 @@ export const StorageService = {
       }
       return n;
     });
-    await AsyncStorage.setItem(STORAGE_KEYS.NOTIFICATIONS, JSON.stringify(updated));
+    await SecureStorage.setItem(STORAGE_KEYS.NOTIFICATIONS, updated);
   },
 
   async clearNotifications(usn?: string): Promise<void> {
     if (!usn) {
-      await AsyncStorage.setItem(STORAGE_KEYS.NOTIFICATIONS, JSON.stringify([]));
+      await SecureStorage.setItem(STORAGE_KEYS.NOTIFICATIONS, []);
       return;
     }
     const all = await this.getNotifications();
     const filtered = all.filter((n) => n.usn.toUpperCase() !== usn.toUpperCase());
-    await AsyncStorage.setItem(STORAGE_KEYS.NOTIFICATIONS, JSON.stringify(filtered));
+    await SecureStorage.setItem(STORAGE_KEYS.NOTIFICATIONS, filtered);
   },
 
   async swoLockOuting(
@@ -3697,8 +3694,7 @@ export const StorageService = {
     }
 
     try {
-      const stored = await AsyncStorage.getItem(STORAGE_KEYS.BLOCKED_STUDENTS);
-      let list = stored ? JSON.parse(stored) : [];
+      const list = (await SecureStorage.getItem<any[]>(STORAGE_KEYS.BLOCKED_STUDENTS, SchemaValidators.isArray as any)) || [];
       const exists = list.find((b: any) => b.usn.toUpperCase() === cleanUsn);
       if (!exists) {
         const allStudents = await this.getAllStudents();
@@ -3717,7 +3713,7 @@ export const StorageService = {
           blockedAt: nowStr,
           reason,
         });
-        await AsyncStorage.setItem(STORAGE_KEYS.BLOCKED_STUDENTS, JSON.stringify(list));
+        await SecureStorage.setItem(STORAGE_KEYS.BLOCKED_STUDENTS, list);
       }
     } catch (e) {
       console.warn('swoLockOuting storage error:', e);
@@ -3755,10 +3751,10 @@ export const StorageService = {
     }
 
     try {
-      const stored = await AsyncStorage.getItem(STORAGE_KEYS.BLOCKED_STUDENTS);
+      const stored = await SecureStorage.getItem<any[]>(STORAGE_KEYS.BLOCKED_STUDENTS, SchemaValidators.isArray as any);
       if (stored) {
-        const list = JSON.parse(stored).filter((b: any) => b.usn.toUpperCase() !== cleanUsn);
-        await AsyncStorage.setItem(STORAGE_KEYS.BLOCKED_STUDENTS, JSON.stringify(list));
+        const list = stored.filter((b: any) => b.usn.toUpperCase() !== cleanUsn);
+        await SecureStorage.setItem(STORAGE_KEYS.BLOCKED_STUDENTS, list);
       }
     } catch (e) {
       console.warn('swoPermitOuting storage error:', e);
@@ -3793,7 +3789,7 @@ export const StorageService = {
     try {
       const serverBlocked = await api.getBlockedStudents().catch(() => null);
       if (serverBlocked && Array.isArray(serverBlocked) && serverBlocked.length > 0) {
-        await AsyncStorage.setItem(STORAGE_KEYS.BLOCKED_STUDENTS, JSON.stringify(serverBlocked));
+        await SecureStorage.setItem(STORAGE_KEYS.BLOCKED_STUDENTS, serverBlocked);
         return serverBlocked;
       }
     } catch {
@@ -3804,9 +3800,9 @@ export const StorageService = {
     let blockedList: Array<any> = [];
 
     try {
-      const stored = await AsyncStorage.getItem(STORAGE_KEYS.BLOCKED_STUDENTS);
+      const stored = await SecureStorage.getItem<any[]>(STORAGE_KEYS.BLOCKED_STUDENTS, SchemaValidators.isArray as any);
       if (stored) {
-        blockedList = JSON.parse(stored);
+        blockedList = stored;
       } else {
         blockedList = [
           {
@@ -3819,7 +3815,7 @@ export const StorageService = {
             reason: 'Late Return Curfew Violation: Returned at 05:15 PM (Breached 04:30 PM cutoff by 45m).',
           },
         ];
-        await AsyncStorage.setItem(STORAGE_KEYS.BLOCKED_STUDENTS, JSON.stringify(blockedList));
+        await SecureStorage.setItem(STORAGE_KEYS.BLOCKED_STUDENTS, blockedList);
       }
     } catch {
       blockedList = [];
@@ -3877,9 +3873,9 @@ export const StorageService = {
       (profile.usn.toUpperCase() === cleanUsn ? profile.guardianContact : matchedStudent?.guardianContact || '+91 98765 43210');
 
     const now = new Date().toISOString().replace('T', ' ').substring(0, 16);
-    const tokenNumber = `EMG-${Math.floor(10000 + Math.random() * 90000)}`;
-    const newId = `EMG-${Math.floor(1000 + Math.random() * 9000)}`;
-    const uniqueSuffix = Math.floor(10000 + Math.random() * 90000);
+    const tokenNumber = `EMG-${secureRandomDigits(5)}`;
+    const newId = `EMG-${secureRandomDigits(4)}`;
+    const uniqueSuffix = secureRandomDigits(5);
     const regId = `REG-EMG-${cleanUsn}-${uniqueSuffix}`;
     const barcode = `*${regId}*`;
     const studentBarcode = this.getStudentBarcode(cleanUsn);
@@ -3925,20 +3921,18 @@ export const StorageService = {
 
     // 1. Save to Student Leaves Storage
     try {
-      const data = await AsyncStorage.getItem(STORAGE_KEYS.LEAVES);
-      const allMyLeaves: LeaveApplication[] = data ? JSON.parse(data) : [];
+      const allMyLeaves: LeaveApplication[] = (await SecureStorage.getItem<LeaveApplication[]>(STORAGE_KEYS.LEAVES, SchemaValidators.isArray as any)) ?? [];
       const updatedMyLeaves = [newLeave, ...allMyLeaves];
-      await AsyncStorage.setItem(STORAGE_KEYS.LEAVES, JSON.stringify(updatedMyLeaves));
+      await SecureStorage.setItem(STORAGE_KEYS.LEAVES, updatedMyLeaves);
     } catch {
       // ignore
     }
 
     // 2. Save to Admin Master Leaves Storage
     try {
-      const stored = await AsyncStorage.getItem(STORAGE_KEYS.ADMIN_LEAVES);
-      const adminLeaves: LeaveApplication[] = stored ? JSON.parse(stored) : [];
+      const adminLeaves: LeaveApplication[] = (await SecureStorage.getItem<LeaveApplication[]>(STORAGE_KEYS.ADMIN_LEAVES, SchemaValidators.isArray as any)) ?? [];
       const updatedAdminLeaves = [newLeave, ...adminLeaves];
-      await AsyncStorage.setItem(STORAGE_KEYS.ADMIN_LEAVES, JSON.stringify(updatedAdminLeaves));
+      await SecureStorage.setItem(STORAGE_KEYS.ADMIN_LEAVES, updatedAdminLeaves);
     } catch {
       // ignore
     }
@@ -3947,7 +3941,7 @@ export const StorageService = {
     try {
       const publicRoster = await this.getPublicOutpass();
       const newPublicItem = {
-        id: `OUT-EMG-${Math.floor(100 + Math.random() * 900)}`,
+        id: `OUT-EMG-${secureRandomDigits(3)}`,
         usn: cleanUsn,
         hostelBlock: hostelBlock,
         leaveType: 'Emergency Leave (AO Sanctioned)' as any,
@@ -3956,7 +3950,7 @@ export const StorageService = {
         days: params.totalDays || 1,
         status: 'Approved' as const,
       };
-      await AsyncStorage.setItem(STORAGE_KEYS.PUBLIC_OUTPASS, JSON.stringify([newPublicItem, ...publicRoster]));
+      await SecureStorage.setItem(STORAGE_KEYS.PUBLIC_OUTPASS, [newPublicItem, ...publicRoster]);
     } catch {
       // ignore
     }
@@ -4036,10 +4030,10 @@ export const StorageService = {
     });
 
     const now = new Date().toISOString().replace('T', ' ').substring(0, 16);
-    const passCode = isCompensation ? `COMP-PASS-${Math.floor(10000 + Math.random() * 90000)}` : `COUPON-${Math.floor(10000 + Math.random() * 90000)}`;
-    const tokenNumber = isCompensation ? `TK-CP-${Math.floor(10000 + Math.random() * 90000)}` : `DUP-${Math.floor(10000 + Math.random() * 90000)}`;
-    const newId = `DUP-${Math.floor(1000 + Math.random() * 9000)}`;
-    const uniqueSuffix = Math.floor(10000 + Math.random() * 90000);
+    const passCode = isCompensation ? `COMP-PASS-${secureRandomDigits(5)}` : `COUPON-${secureRandomDigits(5)}`;
+    const tokenNumber = isCompensation ? `TK-CP-${secureRandomDigits(5)}` : `DUP-${secureRandomDigits(5)}`;
+    const newId = `DUP-${secureRandomDigits(4)}`;
+    const uniqueSuffix = secureRandomDigits(5);
     const regId = `REG-DUP-${cleanUsn}-${uniqueSuffix}`;
     const barcode = `*${regId}*`;
     const studentBarcode = this.getStudentBarcode(cleanUsn);
@@ -4092,20 +4086,18 @@ export const StorageService = {
 
     // 1. Save to Student Leaves Storage
     try {
-      const data = await AsyncStorage.getItem(STORAGE_KEYS.LEAVES);
-      const allMyLeaves: LeaveApplication[] = data ? JSON.parse(data) : [];
+      const allMyLeaves: LeaveApplication[] = (await SecureStorage.getItem<LeaveApplication[]>(STORAGE_KEYS.LEAVES, SchemaValidators.isArray as any)) ?? [];
       const updatedMyLeaves = [newLeave, ...allMyLeaves];
-      await AsyncStorage.setItem(STORAGE_KEYS.LEAVES, JSON.stringify(updatedMyLeaves));
+      await SecureStorage.setItem(STORAGE_KEYS.LEAVES, updatedMyLeaves);
     } catch {
       // ignore
     }
 
     // 2. Save to Admin Master Leaves Storage
     try {
-      const stored = await AsyncStorage.getItem(STORAGE_KEYS.ADMIN_LEAVES);
-      const adminLeaves: LeaveApplication[] = stored ? JSON.parse(stored) : [];
+      const adminLeaves: LeaveApplication[] = (await SecureStorage.getItem<LeaveApplication[]>(STORAGE_KEYS.ADMIN_LEAVES, SchemaValidators.isArray as any)) ?? [];
       const updatedAdminLeaves = [newLeave, ...adminLeaves];
-      await AsyncStorage.setItem(STORAGE_KEYS.ADMIN_LEAVES, JSON.stringify(updatedAdminLeaves));
+      await SecureStorage.setItem(STORAGE_KEYS.ADMIN_LEAVES, updatedAdminLeaves);
     } catch {
       // ignore
     }
@@ -4114,7 +4106,7 @@ export const StorageService = {
     try {
       const publicRoster = await this.getPublicOutpass();
       const newPublicItem = {
-        id: `OUT-DUP-${Math.floor(100 + Math.random() * 900)}`,
+        id: `OUT-DUP-${secureRandomDigits(3)}`,
         usn: cleanUsn,
         hostelBlock: hostelBlock,
         leaveType: leaveType,
@@ -4123,7 +4115,7 @@ export const StorageService = {
         days: sessionCalc.totalCalendarDays,
         status: 'Approved' as const,
       };
-      await AsyncStorage.setItem(STORAGE_KEYS.PUBLIC_OUTPASS, JSON.stringify([newPublicItem, ...publicRoster]));
+      await SecureStorage.setItem(STORAGE_KEYS.PUBLIC_OUTPASS, [newPublicItem, ...publicRoster]);
     } catch {
       // ignore
     }
@@ -4131,7 +4123,7 @@ export const StorageService = {
     // 4. Update profile quota if current logged-in student
     if (profile.usn.toUpperCase() === cleanUsn) {
       const newCount = profile.leavesCount + sessionCalc.chargedDays;
-      await AsyncStorage.setItem(STORAGE_KEYS.PROFILE, JSON.stringify({ ...profile, leavesCount: newCount }));
+      await SecureStorage.setItem(STORAGE_KEYS.PROFILE, { ...profile, leavesCount: newCount }, SchemaValidators.isProfile as any);
     }
 
     // 5. Send High-Priority Notification to Student
@@ -4167,14 +4159,13 @@ export const StorageService = {
   // =========================================================
   async getVehicleSlots(): Promise<VehicleSlot[]> {
     try {
-      const data = await AsyncStorage.getItem(STORAGE_KEYS.VEHICLE_SLOTS);
-      if (data) {
-        const parsed = JSON.parse(data);
+      const parsed = await SecureStorage.getItem<VehicleSlot[]>(STORAGE_KEYS.VEHICLE_SLOTS, SchemaValidators.isArray as any);
+      if (parsed) {
         if (Array.isArray(parsed) && parsed.length >= 25) {
           return parsed;
         }
       }
-      await AsyncStorage.setItem(STORAGE_KEYS.VEHICLE_SLOTS, JSON.stringify(INITIAL_VEHICLE_SLOTS));
+      await SecureStorage.setItem(STORAGE_KEYS.VEHICLE_SLOTS, INITIAL_VEHICLE_SLOTS);
       return INITIAL_VEHICLE_SLOTS;
     } catch {
       return INITIAL_VEHICLE_SLOTS;
@@ -4183,9 +4174,9 @@ export const StorageService = {
 
   async getVehicleBookings(): Promise<VehicleBooking[]> {
     try {
-      const data = await AsyncStorage.getItem(STORAGE_KEYS.VEHICLE_BOOKINGS);
-      if (data) return JSON.parse(data);
-      await AsyncStorage.setItem(STORAGE_KEYS.VEHICLE_BOOKINGS, JSON.stringify(INITIAL_VEHICLE_BOOKINGS));
+      const data = await SecureStorage.getItem<any>(STORAGE_KEYS.VEHICLE_BOOKINGS, SchemaValidators.isArray as any);
+      if (data) return data;
+      await SecureStorage.setItem(STORAGE_KEYS.VEHICLE_BOOKINGS, INITIAL_VEHICLE_BOOKINGS);
       return INITIAL_VEHICLE_BOOKINGS;
     } catch {
       return INITIAL_VEHICLE_BOOKINGS;
@@ -4312,7 +4303,7 @@ export const StorageService = {
     }
 
     const destCode = params.destination === 'Vidyagiri' ? 'VID' : params.destination === 'Mijar (Hostel)' ? 'MJR' : 'HLT';
-    const randomNum = Math.floor(1000 + Math.random() * 9000);
+    const randomNum = secureRandomDigits(4);
     const token = `VB-${destCode}-${randomNum}`;
     const nowTimeStr = new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
 
@@ -4355,7 +4346,7 @@ export const StorageService = {
     };
 
     const updated = [newBooking, ...allBookings];
-    await AsyncStorage.setItem(STORAGE_KEYS.VEHICLE_BOOKINGS, JSON.stringify(updated));
+    await SecureStorage.setItem(STORAGE_KEYS.VEHICLE_BOOKINGS, updated);
 
     // Send student confirmation notification
     await this.addNotification({
@@ -4376,7 +4367,7 @@ export const StorageService = {
   async cancelVehicleBooking(bookingId: string): Promise<void> {
     const all = await this.getVehicleBookings();
     const updated = all.map((b) => (b.id === bookingId ? { ...b, status: 'Cancelled' as const } : b));
-    await AsyncStorage.setItem(STORAGE_KEYS.VEHICLE_BOOKINGS, JSON.stringify(updated));
+    await SecureStorage.setItem(STORAGE_KEYS.VEHICLE_BOOKINGS, updated);
   },
 
   // =========================================================
@@ -4387,16 +4378,16 @@ export const StorageService = {
     try {
       const serverPetitions = await api.getAoPetitions(usn).catch(() => null);
       if (serverPetitions && Array.isArray(serverPetitions) && serverPetitions.length > 0) {
-        await AsyncStorage.setItem(STORAGE_KEYS.AO_PETITIONS, JSON.stringify(serverPetitions));
+        await SecureStorage.setItem(STORAGE_KEYS.AO_PETITIONS, serverPetitions);
         return serverPetitions;
       }
-      const stored = await AsyncStorage.getItem(STORAGE_KEYS.AO_PETITIONS);
+      const stored = await SecureStorage.getItem<AoStudentPetition[]>(STORAGE_KEYS.AO_PETITIONS, SchemaValidators.isArray as any);
       let list: AoStudentPetition[] = [];
       if (stored) {
-        list = JSON.parse(stored);
+        list = stored;
       } else {
         list = INITIAL_AO_PETITIONS;
-        await AsyncStorage.setItem(STORAGE_KEYS.AO_PETITIONS, JSON.stringify(list));
+        await SecureStorage.setItem(STORAGE_KEYS.AO_PETITIONS, list);
       }
       if (usn) {
         return list.filter((p) => p.usn.toUpperCase() === usn.trim().toUpperCase());
@@ -4419,7 +4410,7 @@ export const StorageService = {
       status: 'Pending AO Approval',
     };
     const updated = [newPetition, ...all];
-    await AsyncStorage.setItem(STORAGE_KEYS.AO_PETITIONS, JSON.stringify(updated));
+    await SecureStorage.setItem(STORAGE_KEYS.AO_PETITIONS, updated);
     api.submitAoPetition(newPetition).catch(() => {});
 
     // Notify student
@@ -4463,7 +4454,7 @@ export const StorageService = {
       return p;
     });
 
-    await AsyncStorage.setItem(STORAGE_KEYS.AO_PETITIONS, JSON.stringify(updated));
+    await SecureStorage.setItem(STORAGE_KEYS.AO_PETITIONS, updated);
     api.approveAoPetition(petitionId, { aoRemarks, certificateRefNumber: refNumber }).catch(() => {});
 
     if (approvedItem) {
@@ -4505,7 +4496,7 @@ export const StorageService = {
       return p;
     });
 
-    await AsyncStorage.setItem(STORAGE_KEYS.AO_PETITIONS, JSON.stringify(updated));
+    await SecureStorage.setItem(STORAGE_KEYS.AO_PETITIONS, updated);
     api.rejectAoPetition(petitionId, { aoRemarks }).catch(() => {});
 
     if (rejectedItem) {
@@ -4527,6 +4518,11 @@ export const StorageService = {
   },
 
   async resetAllData(): Promise<void> {
-    await AsyncStorage.clear();
+    await SecureStorage.clearAppKeys();
+    await SecureSessionService.clearSession();
+  },
+
+  getStorageIntegrityEvents() {
+    return SecureStorage.getIntegrityEvents();
   },
 };

@@ -24,7 +24,7 @@ import {
   Info,
 } from 'lucide-react-native';
 import { colors } from '../theme/colors';
-import { ICON_HIT_SLOP } from '../theme/layout';
+import { ANDROID_INPUT_FIX, ICON_HIT_SLOP } from '../theme/layout';
 import { BottomSheetWrapper } from './BottomSheetWrapper';
 import { OutingApplication, LeaveApplication, UserProfile } from '../types';
 import { CURFEW_CONFIG } from '../utils/curfew';
@@ -392,7 +392,7 @@ export const ApplyHolidayPassModal: React.FC<ApplyHolidayPassModalProps> = ({
                 <View style={styles.inputGroup}>
                   <Text style={styles.inputLabel}>Destination Home Address</Text>
                   <TextInput
-                    style={[styles.input, { minHeight: 56, textAlignVertical: 'top' }]}
+                    style={[styles.input, { minHeight: 64, paddingVertical: 10, textAlignVertical: 'top' }]}
                     value={homeAddress}
                     onChangeText={setHomeAddress}
                     placeholder="Complete home residential address"
@@ -626,6 +626,8 @@ const styles = StyleSheet.create({
     fontSize: 14,
     fontWeight: '800',
     color: '#065F46',
+    flex: 1,
+    minWidth: 0,
   },
   homepassBannerDesc: {
     fontSize: 12,
@@ -677,7 +679,9 @@ const styles = StyleSheet.create({
     borderRadius: 10,
     paddingHorizontal: 12,
     paddingVertical: 10,
+    minHeight: 42,
     fontSize: 14,
+    ...ANDROID_INPUT_FIX,
     color: colors.text,
   },
   submitBtn: {

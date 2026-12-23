@@ -11,6 +11,7 @@ import {
   ActivityIndicator,
   Platform,
   KeyboardAvoidingView,
+  useWindowDimensions,
 } from 'react-native';
 import * as ImagePicker from 'expo-image-picker';
 import {
@@ -40,7 +41,7 @@ import {
 } from 'lucide-react-native';
 import { Header } from '../components/Header';
 import { colors } from '../theme/colors';
-import { KBV_BEHAVIOR } from '../theme/layout';
+import { ANDROID_INPUT_FIX, KBV_BEHAVIOR } from '../theme/layout';
 import {
   UserProfile,
   GrievanceTicket,
@@ -58,6 +59,8 @@ import {
 } from '../utils/vehicleTimings';
 
 export const GrievanceScreen: React.FC<{ navigation: any; route?: any }> = ({ navigation, route }) => {
+  const { width } = useWindowDimensions();
+  const isCompactPhone = width < 380;
   const [profile, setProfile] = useState<UserProfile | null>(null);
   const [grievances, setGrievances] = useState<GrievanceTicket[]>([]);
   const [isFormVisible, setIsFormVisible] = useState(false);
@@ -748,7 +751,7 @@ export const GrievanceScreen: React.FC<{ navigation: any; route?: any }> = ({ na
                 {selectedRoute === 'Mijar to Vidhyagiri Health Center' && (
                   <View style={{ marginTop: 8, marginBottom: 4 }}>
                     <Text style={styles.subFieldLabel}>Sub-Destination:</Text>
-                    <View style={{ flexDirection: 'row', gap: 8 }}>
+                    <View style={styles.subDestRow}>
                       <TouchableOpacity
                         style={[
                           styles.subDestChip,
@@ -1070,7 +1073,7 @@ export const GrievanceScreen: React.FC<{ navigation: any; route?: any }> = ({ na
                       scheduleRouteTab === 'Mijar to Vidhyagiri Health Center' && styles.timetableTabBtnTextActive,
                     ]}
                   >
-                    Mijar ➔ Health Center (17)
+                    {isCompactPhone ? 'Mijar ➔ Clinic (17)' : 'Mijar ➔ Health Center (17)'}
                   </Text>
                 </TouchableOpacity>
 
@@ -1088,7 +1091,7 @@ export const GrievanceScreen: React.FC<{ navigation: any; route?: any }> = ({ na
                       scheduleRouteTab === 'Health Center to Mijar' && styles.timetableTabBtnTextActiveReturn,
                     ]}
                   >
-                    Health Center ➔ Mijar (13)
+                    {isCompactPhone ? 'Clinic ➔ Mijar (13)' : 'Health Center ➔ Mijar (13)'}
                   </Text>
                 </TouchableOpacity>
               </View>
@@ -2092,10 +2095,12 @@ const styles = StyleSheet.create({
     borderWidth: 1,
     borderColor: colors.border,
     borderRadius: 8,
-    paddingHorizontal: 10,
-    paddingVertical: 8,
-    fontSize: 12,
+    paddingHorizontal: 12,
+    paddingVertical: 10,
+    minHeight: 42,
+    fontSize: 13,
     color: colors.text,
+    ...ANDROID_INPUT_FIX,
   },
   cutoffResultCard: {
     flexDirection: 'row',
@@ -2313,6 +2318,7 @@ const styles = StyleSheet.create({
     flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'space-between',
+    gap: 8,
   },
   slotLeft: {
     flexDirection: 'row',
@@ -2524,13 +2530,24 @@ const styles = StyleSheet.create({
     borderColor: '#F59E0B',
     backgroundColor: '#FFFBEB',
   },
+  subDestRow: {
+    flexDirection: 'row',
+    flexWrap: 'wrap',
+    gap: 8,
+  },
   subDestChip: {
-    paddingHorizontal: 10,
-    paddingVertical: 6,
-    borderRadius: 6,
+    paddingHorizontal: 12,
+    paddingVertical: 8,
+    minHeight: 36,
+    borderRadius: 8,
     backgroundColor: '#F1F5F9',
     borderWidth: 1,
     borderColor: '#E2E8F0',
+    justifyContent: 'center',
+    alignItems: 'center',
+    flexGrow: 1,
+    flexBasis: '46%',
+    minWidth: 130,
   },
   subDestChipActive: {
     backgroundColor: colors.primarySubtle,
@@ -2544,6 +2561,7 @@ const styles = StyleSheet.create({
     fontSize: 11,
     fontWeight: '700',
     color: colors.textSecondary,
+    textAlign: 'center',
   },
   subDestChipTextActive: {
     color: colors.primaryDark,
@@ -2555,11 +2573,12 @@ const styles = StyleSheet.create({
     fontSize: 12,
     color: colors.textSecondary,
     marginTop: 2,
+    lineHeight: 16,
   },
   officialTimetableCard: {
     backgroundColor: colors.surfaceCard,
     borderRadius: 14,
-    padding: 16,
+    padding: 14,
     marginBottom: 20,
     borderWidth: 1,
     borderColor: colors.border,
@@ -2582,6 +2601,7 @@ const styles = StyleSheet.create({
     backgroundColor: colors.primary,
     justifyContent: 'center',
     alignItems: 'center',
+    flexShrink: 0,
   },
   officialTimetableTitle: {
     fontSize: 15,
@@ -2592,6 +2612,7 @@ const styles = StyleSheet.create({
     fontSize: 11,
     color: colors.textSecondary,
     marginTop: 2,
+    lineHeight: 15,
   },
   timetableTabRow: {
     flexDirection: 'row',
@@ -2603,8 +2624,12 @@ const styles = StyleSheet.create({
   },
   timetableTabBtn: {
     flex: 1,
+    minWidth: 0,
+    minHeight: 40,
     paddingVertical: 8,
+    paddingHorizontal: 6,
     alignItems: 'center',
+    justifyContent: 'center',
     borderRadius: 6,
   },
   timetableTabBtnActive: {
@@ -2617,6 +2642,7 @@ const styles = StyleSheet.create({
     fontSize: 11,
     fontWeight: '700',
     color: colors.textSecondary,
+    textAlign: 'center',
   },
   timetableTabBtnTextActive: {
     color: '#FFFFFF',
@@ -2629,7 +2655,7 @@ const styles = StyleSheet.create({
     alignItems: 'center',
     gap: 8,
     backgroundColor: '#F0FDFA',
-    paddingVertical: 8,
+    paddingVertical: 9,
     paddingHorizontal: 12,
     borderRadius: 8,
     borderWidth: 1,
@@ -2641,6 +2667,8 @@ const styles = StyleSheet.create({
     color: '#0F766E',
     fontWeight: '600',
     flex: 1,
+    minWidth: 0,
+    lineHeight: 17,
   },
   timetableGrid: {
     flexDirection: 'row',
@@ -2650,13 +2678,18 @@ const styles = StyleSheet.create({
   timetableChip: {
     flexDirection: 'row',
     alignItems: 'center',
-    gap: 6,
+    justifyContent: 'space-between',
+    flexGrow: 1,
+    flexBasis: '47%',
+    minWidth: 132,
+    gap: 4,
     backgroundColor: '#F8FAFC',
     borderWidth: 1,
     borderColor: '#E2E8F0',
     borderRadius: 8,
-    paddingHorizontal: 10,
-    paddingVertical: 7,
+    paddingHorizontal: 9,
+    paddingVertical: 8,
+    minHeight: 38,
   },
   timetableChipNext: {
     backgroundColor: '#ECFDF5',
@@ -2671,7 +2704,8 @@ const styles = StyleSheet.create({
     backgroundColor: '#E2E8F0',
     borderRadius: 4,
     paddingHorizontal: 4,
-    paddingVertical: 1,
+    paddingVertical: 2,
+    flexShrink: 0,
   },
   chipNumBadgeNext: {
     backgroundColor: '#10B981',
@@ -2688,6 +2722,7 @@ const styles = StyleSheet.create({
     fontSize: 12,
     fontWeight: '700',
     color: colors.text,
+    flexShrink: 1,
   },
   chipTimeTextNext: {
     color: '#065F46',
@@ -2697,17 +2732,19 @@ const styles = StyleSheet.create({
     backgroundColor: '#10B981',
     borderRadius: 4,
     paddingHorizontal: 5,
-    paddingVertical: 1,
+    paddingVertical: 2,
+    flexShrink: 0,
   },
   chipNextTagText: {
-    fontSize: 9,
+    fontSize: 8,
     fontWeight: '800',
     color: '#FFFFFF',
   },
   chipDepartedTagText: {
-    fontSize: 9,
+    fontSize: 8,
     fontWeight: '600',
     color: '#94A3B8',
+    flexShrink: 0,
   },
   timetableTapHint: {
     fontSize: 11,

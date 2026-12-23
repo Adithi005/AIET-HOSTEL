@@ -59,14 +59,22 @@ if (userArgs.includes('--tunnel')) {
 const args = ['expo', 'start', '-c', ...userArgs];
 console.log(`[AIETNEST] Starting Expo: npx ${args.join(' ')}`);
 
-const child = spawn(process.platform === 'win32' ? 'npx.cmd' : 'npx', args, {
-  stdio: 'inherit',
-  shell: true,
-  env: {
-    ...process.env,
-    ...(detectedIp ? { REACT_NATIVE_PACKAGER_HOSTNAME: detectedIp } : {}),
-  },
-});
+const isWin = process.platform === 'win32';
+const child = isWin
+  ? spawn('cmd.exe', ['/c', 'npx', ...args], {
+      stdio: 'inherit',
+      env: {
+        ...process.env,
+        ...(detectedIp ? { REACT_NATIVE_PACKAGER_HOSTNAME: detectedIp } : {}),
+      },
+    })
+  : spawn('npx', args, {
+      stdio: 'inherit',
+      env: {
+        ...process.env,
+        ...(detectedIp ? { REACT_NATIVE_PACKAGER_HOSTNAME: detectedIp } : {}),
+      },
+    });
 
 child.on('exit', (code) => {
   process.exit(code || 0);

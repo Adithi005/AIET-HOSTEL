@@ -1,9 +1,25 @@
 const fs = require('fs');
 const path = require('path');
+const crypto = require('crypto');
 
-const DB_FILE = path.join(__dirname, 'data', 'db.json');
+const DATA_DIR = path.join(__dirname, 'data');
+const DB_FILE = path.join(DATA_DIR, 'db.json');
+const BACKUP_DIR = path.join(DATA_DIR, 'backups');
+const SCHEMA_VERSION = 2;
+const MAX_BACKUPS = 10;
+const MAX_AUDIT_LOGS = 500;
 
-// Initial seed data
+// Ensure required directories exist with restrictive permissions where supported
+function ensureDir(dir) {
+  if (!fs.existsSync(dir)) {
+    fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+  }
+}
+
+ensureDir(DATA_DIR);
+ensureDir(BACKUP_DIR);
+
+// Initial seed data (only used when initializing a brand new database or if all backups are gone)
 const initialData = {
   profile: {
     usn: '1RV22CS089',
@@ -82,7 +98,7 @@ const initialData = {
       status: 'Returned & Closed',
       outpassToken: 'OP-59810',
       movementHistory: [],
-    }
+    },
   ],
   leaves: [
     {
@@ -108,18 +124,20 @@ const initialData = {
       chargedDays: 0,
       isAutoApproved: true,
       movementHistory: [],
-    }
+    },
   ],
   grievances: [
     {
       id: 'GR-101',
+      usn: '1RV22CS089',
+      roomNumber: 'B-304',
       category: 'Maintenance',
       title: 'Study Lamp Switch Replacement',
       description: 'Switch in room B-304 is loose and sparks intermittently.',
       status: 'In Progress',
       createdAt: '2026-09-28',
       assignedTo: 'Electrician Ramesh',
-    }
+    },
   ],
   messRatings: [],
   notifications: [
@@ -130,7 +148,7 @@ const initialData = {
       message: 'Your outing pass for today has been auto-approved.',
       timestamp: 'Today 08:45 AM',
       read: false,
-    }
+    },
   ],
   aoPetitions: [
     {
@@ -202,7 +220,7 @@ const initialData = {
     {
       semester: 4,
       academicYear: '2023-2024',
-      sgpa: 9.20,
+      sgpa: 9.2,
       cgpa: 8.98,
       overallAttendance: 89.2,
       subjects: [
@@ -228,7 +246,7 @@ const initialData = {
       checkInTime: '2026-09-28 08:30 AM',
       recordedByWarden: 'Mr. R. K. Gowda (Warden)',
       remarks: 'Student advised complete bed rest in hostel sick bay.',
-    }
+    },
   ],
   students: [
     {
@@ -266,7 +284,7 @@ const initialData = {
       deviceModel: 'Samsung Galaxy S23 (Android 14)',
       activeDeviceId: 'HWID-S23-7721',
       isInsideCampus: true,
-    }
+    },
   ],
   blockedStudents: [
     {
@@ -277,54 +295,418 @@ const initialData = {
       branch: 'ECE',
       reason: 'Late return curfew breach (+45m past 04:30 PM cutoff)',
       blockedAt: '2026-09-28 17:15',
-    }
+    },
   ],
-  vehicleBookings: []
+  vehicleBookings: [],
+  gateLogs: [],
+  auditLogs: [],
+  profiles: {},
 };
 
-// Ensure data directory exists
-const dataDir = path.dirname(DB_FILE);
-if (!fs.existsSync(dataDir)) {
-  fs.mkdirSync(dataDir, { recursive: true });
+const REQUIRED_ARRAYS = [
+  'outings',
+  'leaves',
+  'grievances',
+  'messRatings',
+  'notifications',
+  'aoPetitions',
+  'academics',
+  'healthLogs',
+  'students',
+  'blockedStudents',
+  'vehicleBookings',
+  'gateLogs',
+  'auditLogs',
+];
+
+function isPlainObject(val) {
+  return val !== null && typeof val === 'object' && !Array.isArray(val);
 }
 
-// Initialize db.json if not present
-if (!fs.existsSync(DB_FILE)) {
-  fs.writeFileSync(DB_FILE, JSON.stringify(initialData, null, 2), 'utf-8');
+function deepClone(val) {
+  return JSON.parse(JSON.stringify(val));
 }
 
-function readDb() {
+function computeChecksum(data) {
+  return crypto.createHash('sha256').update(JSON.stringify(data), 'utf8').digest('hex');
+}
+
+function timingSafeHexEqual(a, b) {
+  if (typeof a !== 'string' || typeof b !== 'string') return false;
+  if (a.length !== b.length || a.length === 0) return false;
   try {
-    const raw = fs.readFileSync(DB_FILE, 'utf-8');
-    const parsed = JSON.parse(raw);
-    let mutated = false;
-    for (const key of Object.keys(initialData)) {
-      if (parsed[key] === undefined || (Array.isArray(initialData[key]) && Array.isArray(parsed[key]) && parsed[key].length === 0 && initialData[key].length > 0)) {
-        parsed[key] = initialData[key];
-        mutated = true;
-      }
-    }
-    if (mutated) {
-      writeDb(parsed);
-    }
-    return parsed;
-  } catch (err) {
-    console.error('Error reading db.json:', err);
-    return initialData;
-  }
-}
-
-function writeDb(data) {
-  try {
-    fs.writeFileSync(DB_FILE, JSON.stringify(data, null, 2), 'utf-8');
-    return true;
-  } catch (err) {
-    console.error('Error writing db.json:', err);
+    return crypto.timingSafeEqual(Buffer.from(a, 'utf8'), Buffer.from(b, 'utf8'));
+  } catch {
     return false;
   }
 }
 
+function validateSchema(data) {
+  if (!isPlainObject(data)) return { valid: false, reason: 'Root database value is not an object' };
+  if (!isPlainObject(data.profile) || typeof data.profile.usn !== 'string') {
+    return { valid: false, reason: 'Missing or invalid profile object' };
+  }
+  for (const key of REQUIRED_ARRAYS) {
+    if (data[key] !== undefined && !Array.isArray(data[key])) {
+      return { valid: false, reason: `Collection "${key}" must be an array` };
+    }
+  }
+  return { valid: true };
+}
+
+function fillMissingCollections(data) {
+  let mutated = false;
+  for (const key of Object.keys(initialData)) {
+    if (data[key] === undefined) {
+      // Only fill truly missing keys; NEVER overwrite intentional empty arrays []
+      data[key] = Array.isArray(initialData[key]) ? [] : deepClone(initialData[key]);
+      if (key === 'profile' || (key !== 'auditLogs' && key !== 'gateLogs' && key !== 'vehicleBookings' && key !== 'messRatings')) {
+        data[key] = deepClone(initialData[key]);
+      }
+      mutated = true;
+    }
+  }
+  return mutated;
+}
+
+function parseAndVerifyEnvelope(raw) {
+  const parsed = JSON.parse(raw);
+
+  // V2 integrity envelope
+  if (isPlainObject(parsed) && parsed.schemaVersion === SCHEMA_VERSION && typeof parsed.checksum === 'string' && 'data' in parsed) {
+    const expected = computeChecksum(parsed.data);
+    if (!timingSafeHexEqual(parsed.checksum, expected)) {
+      return { ok: false, reason: 'SHA-256 checksum mismatch (file corrupted or tampered)' };
+    }
+    const schemaCheck = validateSchema(parsed.data);
+    if (!schemaCheck.valid) {
+      return { ok: false, reason: `Schema validation failed: ${schemaCheck.reason}` };
+    }
+    const migrated = fillMissingCollections(parsed.data);
+    return { ok: true, data: parsed.data, migrated, legacy: false, updatedAt: parsed.updatedAt, checksum: parsed.checksum };
+  }
+
+  // Legacy unwrapped v1 db.json migration path
+  if (process.env.ALLOW_LEGACY_DB !== '1') {
+    return { ok: false, reason: 'Unsigned legacy database rejected (set ALLOW_LEGACY_DB=1 only during an authorized migration)' };
+  }
+  const schemaCheck = validateSchema(parsed);
+  if (!schemaCheck.valid) {
+    return { ok: false, reason: `Invalid database structure: ${schemaCheck.reason}` };
+  }
+  fillMissingCollections(parsed);
+  return { ok: true, data: parsed, migrated: true, legacy: true };
+}
+
+function writeFileAtomically(filePath, content) {
+  const dir = path.dirname(filePath);
+  ensureDir(dir);
+  const tmpPath = path.join(dir, `${path.basename(filePath)}.tmp.${process.pid}.${Date.now()}.${crypto.randomBytes(4).toString('hex')}`);
+  const buffer = Buffer.from(content, 'utf8');
+
+  let fd;
+  try {
+    fd = fs.openSync(tmpPath, 'w', 0o600);
+    const bytesWritten = fs.writeSync(fd, buffer, 0, buffer.length);
+    if (bytesWritten !== buffer.length) {
+      throw new Error(`Incomplete write: wrote ${bytesWritten} of ${buffer.length} bytes`);
+    }
+    fs.fsyncSync(fd);
+    fs.closeSync(fd);
+    fd = undefined;
+
+    // Verify temp file is intact before renaming over primary
+    const verifyRaw = fs.readFileSync(tmpPath, 'utf8');
+    if (verifyRaw.length !== content.length) {
+      throw new Error('Temp file read-back verification failed');
+    }
+
+    // Retry rename briefly on Windows if AV/indexer momentarily holds target
+    let lastErr;
+    for (let attempt = 0; attempt < 5; attempt++) {
+      try {
+        fs.renameSync(tmpPath, filePath);
+        return true;
+      } catch (err) {
+        lastErr = err;
+        if (err.code === 'EPERM' || err.code === 'EBUSY' || err.code === 'EACCES') {
+          const waitUntil = Date.now() + 25 * (attempt + 1);
+          while (Date.now() < waitUntil) {
+            // brief spin wait for atomic sync lock release
+          }
+          continue;
+        }
+        throw err;
+      }
+    }
+    throw lastErr;
+  } catch (err) {
+    if (fd !== undefined) {
+      try { fs.closeSync(fd); } catch {}
+    }
+    try {
+      if (fs.existsSync(tmpPath)) fs.unlinkSync(tmpPath);
+    } catch {}
+    throw err;
+  }
+}
+
+let lastBackupTimestamp = 0;
+
+function createBackupFromRaw(raw, prefix = 'db.backup') {
+  try {
+    ensureDir(BACKUP_DIR);
+    const now = Date.now();
+    if (prefix === 'db.backup' && now - lastBackupTimestamp < 1000) {
+      return; // throttle normal backups to 1/sec
+    }
+    lastBackupTimestamp = now;
+    const stamp = new Date(now).toISOString().replace(/[:.]/g, '-');
+    const backupFile = path.join(BACKUP_DIR, `${prefix}.${stamp}.${crypto.randomBytes(2).toString('hex')}.json`);
+    writeFileAtomically(backupFile, raw);
+
+    // Prune oldest backups beyond MAX_BACKUPS
+    if (prefix === 'db.backup') {
+      const files = fs
+        .readdirSync(BACKUP_DIR)
+        .filter((f) => f.startsWith('db.backup.') && f.endsWith('.json'))
+        .sort()
+        .reverse();
+      for (const oldFile of files.slice(MAX_BACKUPS)) {
+        try { fs.unlinkSync(path.join(BACKUP_DIR, oldFile)); } catch {}
+      }
+    }
+  } catch (err) {
+    console.error('[DB] Failed to create backup:', err.message);
+  }
+}
+
+function quarantineCorruptFile(raw, reason) {
+  try {
+    const stamp = new Date().toISOString().replace(/[:.]/g, '-');
+    const quarantinePath = path.join(DATA_DIR, `db.corrupt.${stamp}.json`);
+    writeFileAtomically(quarantinePath, raw);
+    console.error(`[DB CRITICAL] Quarantined corrupted db.json to ${quarantinePath}. Reason: ${reason}`);
+  } catch (err) {
+    console.error('[DB CRITICAL] Failed to quarantine corrupt db.json:', err.message);
+  }
+}
+
+function recoverFromLatestBackup() {
+  try {
+    ensureDir(BACKUP_DIR);
+    const files = fs
+      .readdirSync(BACKUP_DIR)
+      .filter((f) => (f.startsWith('db.backup.') || f.startsWith('db.legacy.')) && f.endsWith('.json'))
+      .sort()
+      .reverse();
+
+    for (const file of files) {
+      const fullPath = path.join(BACKUP_DIR, file);
+      try {
+        const raw = fs.readFileSync(fullPath, 'utf8');
+        const verified = parseAndVerifyEnvelope(raw);
+        if (verified.ok) {
+          console.warn(`[DB RECOVERY] Restored verified database from backup: ${file}`);
+          return { data: verified.data, source: file };
+        }
+      } catch {
+        // try next older backup
+      }
+    }
+  } catch (err) {
+    console.error('[DB RECOVERY] Error scanning backups:', err.message);
+  }
+  return null;
+}
+
+function appendAuditLogInternal(db, entry) {
+  if (!Array.isArray(db.auditLogs)) db.auditLogs = [];
+  const logEntry = {
+    id: `AUD-${Date.now()}-${crypto.randomBytes(3).toString('hex')}`,
+    timestamp: new Date().toISOString(),
+    actor: String(entry.actor || 'system').slice(0, 120),
+    role: String(entry.role || 'system').slice(0, 40),
+    action: String(entry.action || 'UNKNOWN').slice(0, 80),
+    targetType: entry.targetType ? String(entry.targetType).slice(0, 40) : undefined,
+    targetId: entry.targetId ? String(entry.targetId).slice(0, 80) : undefined,
+    outcome: entry.outcome === 'DENIED' || entry.outcome === 'FAILURE' ? entry.outcome : 'SUCCESS',
+    ip: entry.ip ? String(entry.ip).slice(0, 64) : undefined,
+    details: entry.details ? String(entry.details).slice(0, 300) : undefined,
+  };
+  db.auditLogs.unshift(logEntry);
+  if (db.auditLogs.length > MAX_AUDIT_LOGS) {
+    db.auditLogs = db.auditLogs.slice(0, MAX_AUDIT_LOGS);
+  }
+  return logEntry;
+}
+
+function buildEnvelope(data) {
+  const schemaCheck = validateSchema(data);
+  if (!schemaCheck.valid) {
+    throw new Error(`Refusing to write invalid DB state: ${schemaCheck.reason}`);
+  }
+  const cloned = deepClone(data);
+  const checksum = computeChecksum(cloned);
+  return {
+    schemaVersion: SCHEMA_VERSION,
+    updatedAt: new Date().toISOString(),
+    checksum,
+    data: cloned,
+  };
+}
+
+let lastIntegrityStatus = {
+  healthy: true,
+  schemaVersion: SCHEMA_VERSION,
+  lastCheckedAt: new Date().toISOString(),
+  lastRecovery: null,
+};
+
+function writeDb(data) {
+  try {
+    // Snapshot existing healthy file before replacing
+    if (fs.existsSync(DB_FILE)) {
+      const existingRaw = fs.readFileSync(DB_FILE, 'utf8');
+      const existingCheck = parseAndVerifyEnvelope(existingRaw);
+      if (existingCheck.ok) {
+        createBackupFromRaw(existingRaw, 'db.backup');
+      }
+    }
+
+    const envelope = buildEnvelope(data);
+    writeFileAtomically(DB_FILE, JSON.stringify(envelope, null, 2));
+    lastIntegrityStatus = {
+      ...lastIntegrityStatus,
+      healthy: true,
+      lastCheckedAt: new Date().toISOString(),
+      checksum: envelope.checksum,
+    };
+    return true;
+  } catch (err) {
+    console.error('[DB ERROR] Atomic write failed (previous db.json preserved):', err.message);
+    throw err;
+  }
+}
+
+function readDb() {
+  if (!fs.existsSync(DB_FILE)) {
+    const seed = deepClone(initialData);
+    appendAuditLogInternal(seed, {
+      actor: 'system',
+      role: 'system',
+      action: 'DB_INITIALIZED',
+      outcome: 'SUCCESS',
+      details: 'Initialized new checksum-protected database.',
+    });
+    writeDb(seed);
+    return deepClone(seed);
+  }
+
+  let raw;
+  try {
+    raw = fs.readFileSync(DB_FILE, 'utf8');
+  } catch (err) {
+    console.error('[DB CRITICAL] Failed reading db.json:', err.message);
+    const recovered = recoverFromLatestBackup();
+    if (recovered) {
+      lastIntegrityStatus = {
+        healthy: true,
+        schemaVersion: SCHEMA_VERSION,
+        lastCheckedAt: new Date().toISOString(),
+        lastRecovery: { at: new Date().toISOString(), source: recovered.source, reason: err.message },
+      };
+      return deepClone(recovered.data);
+    }
+    throw err;
+  }
+
+  let verified;
+  try {
+    verified = parseAndVerifyEnvelope(raw);
+  } catch (err) {
+    verified = { ok: false, reason: `JSON parse error: ${err.message}` };
+  }
+
+  if (verified.ok) {
+    if (verified.legacy) {
+      createBackupFromRaw(raw, 'db.legacy');
+      appendAuditLogInternal(verified.data, {
+        actor: 'system',
+        role: 'system',
+        action: 'DB_MIGRATED_TO_V2_INTEGRITY_ENVELOPE',
+        outcome: 'SUCCESS',
+        details: 'Migrated legacy db.json into SHA-256 checksummed v2 envelope.',
+      });
+      writeDb(verified.data);
+    } else if (verified.migrated) {
+      writeDb(verified.data);
+    }
+    lastIntegrityStatus = {
+      ...lastIntegrityStatus,
+      healthy: true,
+      lastCheckedAt: new Date().toISOString(),
+      checksum: verified.checksum || computeChecksum(verified.data),
+    };
+    return deepClone(verified.data);
+  }
+
+  // Primary db.json is corrupted or tampered: quarantine and recover from verified backup
+  quarantineCorruptFile(raw, verified.reason);
+  const recovered = recoverFromLatestBackup();
+  if (recovered) {
+    appendAuditLogInternal(recovered.data, {
+      actor: 'system',
+      role: 'system',
+      action: 'DB_AUTO_RECOVERED_FROM_BACKUP',
+      outcome: 'SUCCESS',
+      details: `Recovered from ${recovered.source} after primary failure: ${verified.reason}`,
+    });
+    writeDb(recovered.data);
+    lastIntegrityStatus = {
+      healthy: true,
+      schemaVersion: SCHEMA_VERSION,
+      lastCheckedAt: new Date().toISOString(),
+      lastRecovery: { at: new Date().toISOString(), source: recovered.source, reason: verified.reason },
+    };
+    return deepClone(recovered.data);
+  }
+
+  throw new Error(`Database corrupt and no valid backup. Restore db.json manually. Reason: ${verified.reason}`);
+}
+
+// Serialized async mutation queue to prevent concurrent read-modify-write race conditions
+let dbLockChain = Promise.resolve();
+
+function withDbLock(fn) {
+  const next = dbLockChain.then(() => fn(), () => fn());
+  dbLockChain = next.catch(() => {});
+  return next;
+}
+
+function getIntegrityStatus() {
+  let backupCount = 0;
+  try {
+    ensureDir(BACKUP_DIR);
+    backupCount = fs.readdirSync(BACKUP_DIR).filter((f) => f.endsWith('.json')).length;
+  } catch {}
+  return {
+    ...lastIntegrityStatus,
+    backupCount,
+  };
+}
+
+// Initialize & verify immediately on module load
+readDb();
+
 module.exports = {
   readDb,
   writeDb,
+  withDbLock,
+  appendAuditLog: appendAuditLogInternal,
+  getIntegrityStatus,
+  computeChecksum,
+  SCHEMA_VERSION,
+  DB_FILE,
+  BACKUP_DIR,
 };

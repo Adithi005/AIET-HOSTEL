@@ -542,16 +542,20 @@ const styles = StyleSheet.create({
   },
   mealToggleRow: {
     flexDirection: 'row',
+    flexWrap: 'wrap',
     gap: 8,
     marginBottom: 12,
   },
   mealToggleBtn: {
     flex: 1,
-    paddingVertical: 7,
+    minWidth: 82,
+    paddingVertical: 8,
+    paddingHorizontal: 6,
     borderRadius: 8,
     borderWidth: 1,
     borderColor: colors.border,
     alignItems: 'center',
+    justifyContent: 'center',
     backgroundColor: colors.background,
   },
   mealToggleBtnActive: {

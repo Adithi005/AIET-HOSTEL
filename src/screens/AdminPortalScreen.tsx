@@ -71,14 +71,14 @@ import {
 } from '../types';
 import { StorageService } from '../services/storage';
 import { api } from '../services/api';
+import { SecureSessionService } from '../services/secureSession';
+import { isValidEmail } from '../utils/security';
 
-export interface AdminCredential {
+export interface AdminDeskMeta {
   role: AdminRole;
   roleName: string;
   department: string;
   adminName: string;
-  email: string;
-  password: string;
   icon: string;
   themeColor: string;
   scope: string;
@@ -87,14 +87,12 @@ export interface AdminCredential {
   jurisdiction: string;
 }
 
-export const ADMIN_CREDENTIALS: Record<AdminRole, AdminCredential> = {
+export const ADMIN_DESKS: Record<AdminRole, AdminDeskMeta> = {
   AO: {
     role: 'AO',
     roleName: 'Administrative Officer (AO)',
     department: 'Central Administration & Institutional Oversight',
     adminName: 'Dr. Prabhakar Rao',
-    email: 'ao@aiet.edu.in',
-    password: 'ao@aiet2026',
     icon: 'award',
     themeColor: '#4F46E5',
     color: '#4F46E5',
@@ -107,8 +105,6 @@ export const ADMIN_CREDENTIALS: Record<AdminRole, AdminCredential> = {
     roleName: 'Hostel Chief Warden',
     department: 'Hostel Administration & Resident Care',
     adminName: 'Mr. R. K. Gowda',
-    email: 'warden@aiet.edu.in',
-    password: 'warden@aiet2026',
     icon: 'shield',
     themeColor: '#D97706',
     color: '#D97706',
@@ -121,8 +117,6 @@ export const ADMIN_CREDENTIALS: Record<AdminRole, AdminCredential> = {
     roleName: 'Student Welfare Officer (SWO)',
     department: 'Student Welfare & Disciplinary Board',
     adminName: 'Dr. Suresh Babu',
-    email: 'swo@aiet.edu.in',
-    password: 'swo@aiet2026',
     icon: 'users',
     themeColor: '#059669',
     color: '#059669',
@@ -135,8 +129,6 @@ export const ADMIN_CREDENTIALS: Record<AdminRole, AdminCredential> = {
     roleName: 'Head of Department (HOD)',
     department: 'Department of Computer Science & Engineering',
     adminName: 'Dr. K. N. Subramanya',
-    email: 'hod@aiet.edu.in',
-    password: 'hod@aiet2026',
     icon: 'graduation-cap',
     themeColor: '#7C3AED',
     color: '#7C3AED',
@@ -199,6 +191,7 @@ export const AdminPortalScreen: React.FC<{ navigation: any }> = ({ navigation })
   const [loginPassword, setLoginPassword] = useState('');
   const [showPassword, setShowPassword] = useState(false);
   const [loginError, setLoginError] = useState('');
+  const [isAuthenticating, setIsAuthenticating] = useState(false);
 
   // Sub-tabs per role with Performance & Allotment analytics
   const [wardenTab, setWardenTab] = useState<'leaves' | 'health' | 'mess' | 'performance'>('leaves');
@@ -250,8 +243,8 @@ export const AdminPortalScreen: React.FC<{ navigation: any }> = ({ navigation })
   const [healthLocation, setHealthLocation] = useState<'Hostel Health Room / Sick Bay' | 'Campus Clinic' | 'Hospital (City / Multispeciality)'>('Hostel Health Room / Sick Bay');
   const [healthHospital, setHealthHospital] = useState('');
   const [healthSymptoms, setHealthSymptoms] = useState('');
-  const [healthDoctor, setHealthDoctor] = useState('Dr. Preethi Rao (Hostel Physician)');
-  const [healthMedicines, setHealthMedicines] = useState('Paracetamol 650mg TDS, ORS');
+  const [healthDoctor, setHealthDoctor] = useState('');
+  const [healthMedicines, setHealthMedicines] = useState('');
   const [healthRemarks, setHealthRemarks] = useState('');
 
   const [selectedHealthToDischarge, setSelectedHealthToDischarge] = useState<HealthRoomLog | null>(null);
@@ -326,13 +319,50 @@ export const AdminPortalScreen: React.FC<{ navigation: any }> = ({ navigation })
   }, []);
 
   useEffect(() => {
-    loadAdminData();
+    let active = true;
     api.checkHealth().then((status) => {
-      setBackendStatus({ online: status.online, url: status.url });
+      if (active) setBackendStatus({ online: status.online, url: status.url });
     });
-  }, [loadAdminData]);
 
-  const handleAdminLogout = () => {
+    // Restore valid hardware-backed admin session if still active
+    SecureSessionService.getSession().then(async (session) => {
+      if (!active || !session) return;
+      const check = await api.verifySession();
+      if (active && check.ok && check.data?.role) {
+        setSelectedRole(check.data.role);
+        setAuthenticatedRole(check.data.role);
+      } else if (check.status === 401) {
+        await SecureSessionService.clearSession();
+      }
+    });
+
+    // Automatically revoke desk access on any 401 Unauthorized response
+    const unsubscribe = SecureSessionService.onUnauthorized(() => {
+      setAuthenticatedRole(null);
+      setLoginPassword('');
+      setLoginError('Your session expired or was revoked. Please sign in again.');
+    });
+
+    return () => {
+      active = false;
+      unsubscribe();
+    };
+  }, []);
+
+  // Strict least-privilege: fetch admin operational data ONLY after authentication
+  useEffect(() => {
+    if (authenticatedRole) {
+      loadAdminData();
+    }
+  }, [authenticatedRole, loadAdminData]);
+
+  const handleAdminLogout = async () => {
+    await api.logout();
+    setAuthenticatedRole(null);
+    setSelectedRole(null);
+    setLoginEmail('');
+    setLoginPassword('');
+    setLoginError('');
     navigation.canGoBack() ? navigation.goBack() : navigation.navigate('MainTabs');
   };
 
@@ -442,7 +472,7 @@ export const AdminPortalScreen: React.FC<{ navigation: any }> = ({ navigation })
       date: new Date().toISOString().split('T')[0],
       status: healthStatus,
       location: healthStatus === 'Referred to Hospital' ? 'Hospital (City / Multispeciality)' : healthLocation,
-      hospitalName: healthStatus === 'Referred to Hospital' ? (healthHospital.trim() || 'Apollo Speciality Hospital') : undefined,
+      hospitalName: healthStatus === 'Referred to Hospital' ? (healthHospital.trim() || undefined) : undefined,
       symptomsOrDiagnosis: healthSymptoms.trim(),
       doctorName: healthDoctor.trim(),
       prescribedMedicines: healthMedicines.trim(),
@@ -454,6 +484,9 @@ export const AdminPortalScreen: React.FC<{ navigation: any }> = ({ navigation })
 
     setShowHealthModal(false);
     setHealthSymptoms('');
+    setHealthDoctor('');
+    setHealthMedicines('');
+    setHealthHospital('');
     setHealthRemarks('');
     await loadAdminData();
     Alert.alert('Logged', `Health entry recorded for ${healthName}.`);
@@ -472,7 +505,7 @@ export const AdminPortalScreen: React.FC<{ navigation: any }> = ({ navigation })
     await StorageService.updateHealthRoomLog(log.id, {
       status: 'Referred to Hospital',
       location: 'Hospital (City / Multispeciality)',
-      hospitalName: 'Apollo Speciality Hospital',
+      hospitalName: log.hospitalName || undefined,
       remarks: 'Transferred to hospital via college vehicle.',
     });
     await loadAdminData();
@@ -599,38 +632,42 @@ Official signed allotment record has been certified.`
     setShowRoomAllotModal(false);
   };
 
-  // Official Mail & Password Authentication Handler
-  const handleLoginSubmit = () => {
-    if (!selectedRole) return;
-    if (!loginEmail.trim() || !loginPassword.trim()) {
+  // Official Mail & Password Authentication Handler (Server-verified scrypt + HMAC session token)
+  const handleLoginSubmit = async () => {
+    if (!selectedRole || isAuthenticating) return;
+    const email = loginEmail.trim().toLowerCase();
+    const password = loginPassword;
+
+    if (!email || !password) {
       setLoginError('Please enter both official institutional email and password.');
       return;
     }
-    const conf = ADMIN_CREDENTIALS[selectedRole];
-    if (
-      loginEmail.trim().toLowerCase() === conf.email.toLowerCase() &&
-      loginPassword.trim() === conf.password
-    ) {
-      setLoginError('');
-      if (Platform.OS !== 'web') {
-        try {
-          Vibration.vibrate(60);
-        } catch {
-          // ignore
+    if (!isValidEmail(email)) {
+      setLoginError('Please enter a valid institutional email address.');
+      return;
+    }
+
+    setIsAuthenticating(true);
+    setLoginError('');
+    try {
+      const result = await api.adminLogin(email, password, selectedRole);
+      if (result.ok && result.data?.user?.role === selectedRole) {
+        setLoginPassword('');
+        setLoginError('');
+        if (Platform.OS !== 'web') {
+          try {
+            Vibration.vibrate(60);
+          } catch {
+            // ignore
+          }
         }
-      }
-      setAuthenticatedRole(selectedRole);
-    } else {
-      const otherRole = (['Warden', 'SWO', 'HOD', 'AO'] as AdminRole[]).find(
-        (r) => ADMIN_CREDENTIALS[r].email.toLowerCase() === loginEmail.trim().toLowerCase()
-      );
-      if (otherRole && otherRole !== selectedRole) {
-        setLoginError(
-          `This email belongs to ${ADMIN_CREDENTIALS[otherRole].roleName}. Please return to All Desks and select the ${otherRole} Desk.`
-        );
+        setAuthenticatedRole(selectedRole);
       } else {
-        setLoginError('Invalid credentials. Please verify your official email and password.');
+        setLoginPassword('');
+        setLoginError(result.error || 'Invalid credentials. Please verify your email and password.');
       }
+    } finally {
+      setIsAuthenticating(false);
     }
   };
 
@@ -754,17 +791,15 @@ Official signed allotment record has been certified.`
 
           <View style={styles.gatewayGrid}>
             {(['Warden', 'SWO', 'HOD', 'AO'] as AdminRole[]).map((r) => {
-              const conf = ADMIN_CREDENTIALS[r];
-              let kpiText = '';
-              if (r === 'Warden') {
-                kpiText = `${pendingWarden} Pending Leaves • ${activeHealthCount} Sick Bay • ${allMessRatings.length} Mess Reviews`;
-              } else if (r === 'SWO') {
-                kpiText = `${pendingSwo} Welfare Leaves • ${openGrievancesCount} Open Issues • ${blockedStudents.length} Curfew Cases`;
-              } else if (r === 'HOD') {
-                kpiText = `${pendingHod} Academic Leaves • ${lowAttendanceSubjects.length} Defaulters`;
-              } else {
-                kpiText = `${students.length} Registered • ${latecomers.length} Late Check-ins • ${aoPetitions.length} Petitions`;
-              }
+              const conf = ADMIN_DESKS[r];
+              const kpiText =
+                r === 'Warden'
+                  ? 'Leave approvals (1–5d) • Sick bay • Mess inspections'
+                  : r === 'SWO'
+                  ? 'Leave approvals (5–8d) • Grievances • Curfew controls'
+                  : r === 'HOD'
+                  ? 'Academic leaves (8–10d) • CIE marks • Attendance'
+                  : 'Student directory • Audit feed • Special passes';
 
               return (
                 <TouchableOpacity
@@ -802,19 +837,8 @@ Official signed allotment record has been certified.`
                       <Text style={styles.gatewayKpiPillText} numberOfLines={1}>{kpiText}</Text>
                     </View>
                     <View style={styles.gatewayFooterActions}>
-                      <TouchableOpacity
-                        style={styles.gatewayDemoBtn}
-                        onPress={(e) => {
-                          e.stopPropagation?.();
-                          setSelectedRole(r);
-                          setAuthenticatedRole(r);
-                        }}
-                        activeOpacity={0.8}
-                      >
-                        <Zap size={12} color="#D97706" />
-                        <Text style={styles.gatewayDemoBtnText}>1-Tap Demo</Text>
-                      </TouchableOpacity>
                       <View style={[styles.gatewayEnterBtn, { backgroundColor: conf.color }]}>
+                        <Lock size={12} color="#FFFFFF" />
                         <Text style={styles.gatewayEnterBtnText}>Sign In</Text>
                         <ChevronRight size={14} color="#FFFFFF" />
                       </View>
@@ -831,7 +855,7 @@ Official signed allotment record has been certified.`
 
   // Dedicated Institutional Mail & Password Login Screen for Selected Desk
   if (selectedRole && authenticatedRole !== selectedRole) {
-    const conf = ADMIN_CREDENTIALS[selectedRole];
+    const conf = ADMIN_DESKS[selectedRole];
 
     return (
       <View style={styles.container}>
@@ -922,7 +946,7 @@ Official signed allotment record has been certified.`
                     setLoginEmail(text);
                     if (loginError) setLoginError('');
                   }}
-                  placeholder={conf.email}
+                  placeholder="Enter official institutional email"
                   placeholderTextColor="#94A3B8"
                   keyboardType="email-address"
                   autoCapitalize="none"
@@ -969,52 +993,34 @@ Official signed allotment record has been certified.`
 
               {/* Submit Button */}
               <TouchableOpacity
-                style={[styles.loginSubmitBtn, { backgroundColor: conf.color }]}
+                style={[
+                  styles.loginSubmitBtn,
+                  { backgroundColor: conf.color, opacity: isAuthenticating ? 0.7 : 1 },
+                ]}
                 onPress={handleLoginSubmit}
+                disabled={isAuthenticating}
                 activeOpacity={0.85}
               >
-                <Lock size={16} color="#FFFFFF" />
+                {isAuthenticating ? (
+                  <ActivityIndicator size="small" color="#FFFFFF" />
+                ) : (
+                  <Lock size={16} color="#FFFFFF" />
+                )}
                 <Text style={styles.loginSubmitBtnText}>
-                  Unlock {selectedRole} Dashboard
+                  {isAuthenticating ? 'Verifying Credentials...' : `Unlock ${selectedRole} Dashboard`}
                 </Text>
               </TouchableOpacity>
 
-              {/* Instant 1-Tap Demo Button */}
-              <TouchableOpacity
-                style={styles.instantDemoBtn}
-                onPress={() => {
-                  setAuthenticatedRole(selectedRole);
-                }}
-                activeOpacity={0.85}
-              >
-                <Zap size={14} color="#D97706" />
-                <Text style={styles.instantDemoBtnText}>
-                  Instant Demo Unlock (Skip Password)
-                </Text>
-              </TouchableOpacity>
-
-              {/* Quick Demo Credentials Autofill for fast testing */}
               <View style={styles.quickFillBox}>
                 <View style={styles.quickFillHeader}>
-                  <Zap size={14} color="#D97706" />
-                  <Text style={styles.quickFillTitle}>Institutional Test Credentials</Text>
+                  <Shield size={14} color="#4F46E5" />
+                  <Text style={[styles.quickFillTitle, { color: '#3730A3' }]}>
+                    Protected Authority Access
+                  </Text>
                 </View>
-                <Text style={styles.quickFillCredText}>
-                  Email: <Text style={styles.boldText}>{conf.email}</Text>
+                <Text style={[styles.quickFillCredText, { color: '#4338CA' }]}>
+                  All sessions are verified server-side using salted scrypt hashes, signed HMAC-SHA256 tokens, rate limiting, and audit logging. Contact IT Administration if you require credentials.
                 </Text>
-                <Text style={styles.quickFillCredText}>
-                  Password: <Text style={styles.boldText}>{conf.password}</Text>
-                </Text>
-                <TouchableOpacity
-                  style={styles.quickFillBtn}
-                  onPress={() => {
-                    setLoginEmail(conf.email);
-                    setLoginPassword(conf.password);
-                    setLoginError('');
-                  }}
-                >
-                  <Text style={styles.quickFillBtnText}>⚡ Auto-Fill This Officer's Credentials</Text>
-                </TouchableOpacity>
               </View>
             </View>
           </ScrollView>
@@ -1023,7 +1029,7 @@ Official signed allotment record has been certified.`
     );
   }
 
-  const currentOfficer = ADMIN_CREDENTIALS[selectedRole];
+  const currentOfficer = ADMIN_DESKS[selectedRole];
 
   return (
     <View style={styles.container}>
@@ -1033,7 +1039,8 @@ Official signed allotment record has been certified.`
           <View style={styles.topBarLeft}>
             <TouchableOpacity
               style={styles.backBtn}
-              onPress={() => {
+              onPress={async () => {
+                await api.logout();
                 setAuthenticatedRole(null);
                 setSelectedRole(null);
                 setLoginEmail('');
@@ -2205,8 +2212,8 @@ Official signed allotment record has been certified.`
                       <Text style={styles.sectionHeading}>Current Gate Pass Status</Text>
                       {selectedDossier.activePass ? (
                         <View style={{ gap: 6, backgroundColor: '#F8FAFC', padding: 10, borderRadius: 8, borderWidth: 1, borderColor: '#E2E8F0' }}>
-                          <View style={{ flexDirection: 'row', justifyContent: 'space-between' }}>
-                            <Text style={{ fontWeight: '700', color: '#1E293B' }}>
+                          <View style={{ flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 6 }}>
+                            <Text style={{ fontWeight: '700', color: '#1E293B', flex: 1, minWidth: 0 }}>
                               {selectedDossier.activePassType} ({(selectedDossier.activePass as any).id || 'ACTIVE'})
                             </Text>
                             <View style={[styles.badge, styles.badgePending]}>
@@ -2247,8 +2254,8 @@ Official signed allotment record has been certified.`
                       ) : (
                         selectedDossier.movementHistory.slice(0, 5).map((evt, idx) => (
                           <View key={idx} style={styles.movementItem}>
-                            <View style={{ flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center' }}>
-                              <Text style={{ fontWeight: '700', fontSize: 12, color: evt.action === 'Check Out' ? '#D97706' : '#10B981' }}>
+                            <View style={{ flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 6 }}>
+                              <Text style={{ fontWeight: '700', fontSize: 12, color: evt.action === 'Check Out' ? '#D97706' : '#10B981', flexShrink: 1 }}>
                                 {evt.action === 'Check Out' ? '↗ Gate Departure' : '↙ Gate Arrival'}
                               </Text>
                               <Text style={{ fontSize: 11, color: '#64748B' }}>{evt.timestamp}</Text>
@@ -2277,15 +2284,19 @@ Official signed allotment record has been certified.`
                           <Text style={styles.sectionHeading}>Sick Bay & Health Care Logs ({studentHealth.length})</Text>
                           {studentHealth.map((h) => (
                             <View key={h.id} style={{ paddingVertical: 6, borderBottomWidth: 1, borderBottomColor: '#F1F5F9' }}>
-                              <View style={{ flexDirection: 'row', justifyContent: 'space-between' }}>
-                                <Text style={{ fontWeight: '700', fontSize: 12, color: '#1E293B' }}>{h.location} ({h.date})</Text>
+                              <View style={{ flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 6 }}>
+                                <Text style={{ fontWeight: '700', fontSize: 12, color: '#1E293B', flex: 1, minWidth: 0 }}>{h.location} ({h.date})</Text>
                                 <View style={[styles.badge, h.status === 'Discharged / Recovered' ? styles.badgeSuccess : styles.badgeDanger]}>
                                   <Text style={styles.badgeText}>{h.status}</Text>
                                 </View>
                               </View>
                               <Text style={styles.infoRowText}>Symptoms / Diagnosis: {h.symptomsOrDiagnosis}</Text>
                               {h.prescribedMedicines ? <Text style={styles.infoRowText}>Prescription: {h.prescribedMedicines}</Text> : null}
-                              {h.remarks ? <Text style={{ fontSize: 11, color: '#64748B', fontStyle: 'italic' }}>Doctor: {h.doctorName} • {h.remarks}</Text> : null}
+                              {h.doctorName || h.remarks ? (
+                                <Text style={{ fontSize: 11, color: '#64748B', fontStyle: 'italic' }}>
+                                  {[h.doctorName ? `Doctor: ${h.doctorName}` : '', h.remarks || ''].filter(Boolean).join(' • ')}
+                                </Text>
+                              ) : null}
                             </View>
                           ))}
                         </View>
@@ -2320,8 +2331,8 @@ Official signed allotment record has been certified.`
                           <Text style={styles.sectionHeading}>Hostel Complaints Logged ({studentGrievances.length})</Text>
                           {studentGrievances.map((g) => (
                             <View key={g.id} style={{ paddingVertical: 6, borderBottomWidth: 1, borderBottomColor: '#F1F5F9' }}>
-                              <View style={{ flexDirection: 'row', justifyContent: 'space-between' }}>
-                                <Text style={{ fontWeight: '700', fontSize: 12, color: '#1E293B' }}>{g.category} (Ticket #{g.id})</Text>
+                              <View style={{ flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 6 }}>
+                                <Text style={{ fontWeight: '700', fontSize: 12, color: '#1E293B', flex: 1, minWidth: 0 }}>{g.category} (Ticket #{g.id})</Text>
                                 <View style={[styles.badge, g.status === 'Resolved' ? styles.badgeSuccess : styles.badgePending]}>
                                   <Text style={styles.badgeText}>{g.status}</Text>
                                 </View>

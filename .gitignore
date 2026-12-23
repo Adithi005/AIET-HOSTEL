@@ -33,6 +33,14 @@ yarn-error.*
 # local env files
 .env*.local
 
+# backend secrets, backups, temp & quarantined files
+server/data/db.json
+server/data/.auth_secret
+server/data/*.json
+server/data/backups/
+server/data/*.tmp.*
+server/data/*.corrupt.*
+
 # typescript
 *.tsbuildinfo
 

@@ -1,917 +1,2144 @@
 const express = require('express');
 const cors = require('cors');
-const { readDb, writeDb } = require('./db');
+const crypto = require('crypto');
+const { readDb, writeDb, withDbLock, appendAuditLog, getIntegrityStatus } = require('./db');
+const {
+  ADMIN_USERS,
+  STUDENT_USERS,
+  ADMIN_ROLES,
+  verifyPassword,
+  signToken,
+  verifyToken,
+  revokeToken,
+  extractBearerToken,
+  generateSecureToken,
+  generateRecordId,
+  getClientIp,
+  checkLoginRateLimit,
+  recordFailedLogin,
+  clearLoginAttempts,
+  createRateLimiter,
+  requireAuth,
+  requireRole,
+  resolveScopedUsn,
+  sanitizeMiddleware,
+  securityHeadersMiddleware,
+  isValidDateString,
+  isValidUsn,
+  isSafeUri,
+  clampString,
+  isValidEmail,
+  isValidPhone,
+  pickAllowed,
+  isAllowedOrigin,
+} = require('./security');
 
 const app = express();
 const PORT = process.env.PORT || 5000;
 
-app.use(cors());
-app.use(express.json());
+// =========================================================
+// AUTHORITATIVE SERVER-SIDE DECLARED HOLIDAYS (2024 - 2026)
+// Mirrors src/utils/holidays.ts — client can NEVER self-declare a holiday!
+// =========================================================
+const HOLIDAYS = [
+  // 2024
+  { start: '2024-01-15', end: '2024-01-15', name: 'Makara Sankranti / Pongal' },
+  { start: '2024-01-26', end: '2024-01-26', name: 'Republic Day' },
+  { start: '2024-03-08', end: '2024-03-08', name: 'Maha Shivaratri' },
+  { start: '2024-03-25', end: '2024-03-25', name: 'Holi Festival' },
+  { start: '2024-04-09', end: '2024-04-09', name: 'Ugadi / Gudi Padwa' },
+  { start: '2024-04-11', end: '2024-04-11', name: 'Eid-ul-Fitr' },
+  { start: '2024-04-14', end: '2024-04-14', name: 'Dr. B.R. Ambedkar Jayanti' },
+  { start: '2024-05-01', end: '2024-05-01', name: 'May Day (Labor Day)' },
+  { start: '2024-06-17', end: '2024-06-17', name: 'Bakrid / Eid al-Adha' },
+  { start: '2024-07-17', end: '2024-07-17', name: 'Muharram' },
+  { start: '2024-08-15', end: '2024-08-15', name: 'Independence Day' },
+  { start: '2024-09-07', end: '2024-09-07', name: 'Ganesh Chaturthi' },
+  { start: '2024-10-02', end: '2024-10-02', name: 'Mahatma Gandhi Jayanti' },
+  { start: '2024-10-11', end: '2024-10-13', name: 'Dussehra / Vijayadashami Break' },
+  { start: '2024-10-31', end: '2024-11-03', name: 'Diwali / Deepavali Holidays' },
+  { start: '2024-11-01', end: '2024-11-01', name: 'Kannada Rajyotsava' },
+  { start: '2024-12-25', end: '2024-12-25', name: 'Christmas Day' },
+  // 2025
+  { start: '2025-01-14', end: '2025-01-16', name: 'Sankranti / Pongal Break' },
+  { start: '2025-01-26', end: '2025-01-26', name: 'Republic Day' },
+  { start: '2025-02-26', end: '2025-02-26', name: 'Maha Shivaratri' },
+  { start: '2025-03-30', end: '2025-03-30', name: 'Ugadi' },
+  { start: '2025-03-31', end: '2025-03-31', name: 'Eid-ul-Fitr' },
+  { start: '2025-04-14', end: '2025-04-14', name: 'Dr. B.R. Ambedkar Jayanti' },
+  { start: '2025-05-01', end: '2025-05-01', name: 'May Day' },
+  { start: '2025-08-15', end: '2025-08-15', name: 'Independence Day' },
+  { start: '2025-08-27', end: '2025-08-27', name: 'Ganesh Chaturthi' },
+  { start: '2025-10-02', end: '2025-10-02', name: 'Mahatma Gandhi Jayanti' },
+  { start: '2025-10-20', end: '2025-10-24', name: 'Diwali / Deepavali Break' },
+  { start: '2025-11-01', end: '2025-11-01', name: 'Kannada Rajyotsava' },
+  { start: '2025-12-25', end: '2025-12-25', name: 'Christmas Day' },
+  // 2026
+  { start: '2026-01-15', end: '2026-01-15', name: 'Makara Sankranti' },
+  { start: '2026-01-26', end: '2026-01-26', name: 'Republic Day' },
+  { start: '2026-03-19', end: '2026-03-19', name: 'Ugadi' },
+  { start: '2026-04-14', end: '2026-04-14', name: 'Dr. B.R. Ambedkar Jayanti' },
+  { start: '2026-05-01', end: '2026-05-01', name: 'May Day' },
+  { start: '2026-08-15', end: '2026-08-15', name: 'Independence Day' },
+  { start: '2026-10-02', end: '2026-10-02', name: 'Gandhi Jayanti' },
+  { start: '2026-11-01', end: '2026-11-01', name: 'Kannada Rajyotsava' },
+  { start: '2026-11-08', end: '2026-11-12', name: 'Diwali Festival Break' },
+  { start: '2026-12-25', end: '2026-12-25', name: 'Christmas Day' },
+];
 
-// Request logger
+function findGovtHoliday(startDate, endDate = startDate) {
+  return HOLIDAYS.find((h) => startDate >= h.start && endDate <= h.end) || null;
+}
+
+function calculateLeaveDaysFromDates(startDate, endDate) {
+  const startMs = Date.parse(`${startDate}T00:00:00Z`);
+  const endMs = Date.parse(`${endDate}T00:00:00Z`);
+  return Math.round((endMs - startMs) / 86400000) + 1;
+}
+
+function calculateChargedDaysServer(totalCalendarDays, startSession, returnSession, isGovtHoliday) {
+  if (isGovtHoliday) return 0;
+  let counted = totalCalendarDays;
+  if (startSession === 'Evening' && counted > 0) counted -= 1;
+  if (returnSession === 'Morning' && counted > 0) counted -= 1;
+  return Math.max(0, counted);
+}
+
+// Lookup or lazily initialize per-student profile record (never shares one global db.profile across students)
+function getOrCreateStudentProfile(db, usn) {
+  const cleanUsn = String(usn || '').trim().toUpperCase();
+  if (!db.profiles || typeof db.profiles !== 'object' || Array.isArray(db.profiles)) {
+    db.profiles = {};
+  }
+  if (db.profile && db.profile.usn && !db.profiles[String(db.profile.usn).toUpperCase()]) {
+    db.profiles[String(db.profile.usn).toUpperCase()] = { ...db.profile };
+  }
+  if (db.profiles[cleanUsn]) {
+    return db.profiles[cleanUsn];
+  }
+  const dirEntry = (db.students || []).find((s) => String(s.usn).toUpperCase() === cleanUsn);
+  if (dirEntry) {
+    const authUser = STUDENT_USERS.get(cleanUsn);
+    const created = {
+      usn: cleanUsn,
+      name: dirEntry.name || cleanUsn,
+      branch: dirEntry.branch || 'Engineering',
+      mail: authUser?.email || '',
+      contactNumber: dirEntry.contactNumber || '',
+      guardianContact: dirEntry.guardianContact || '',
+      hostelBlock: dirEntry.hostelBlock || '',
+      roomNumber: dirEntry.roomNumber || '',
+      currentSemester: dirEntry.currentSemester || 5,
+      academicYear: dirEntry.year || '',
+      leavesCount: 0,
+      isOutingBlocked: (db.blockedStudents || []).some((b) => String(b.usn).toUpperCase() === cleanUsn),
+      outingBlockReason:
+        (db.blockedStudents || []).find((b) => String(b.usn).toUpperCase() === cleanUsn)?.reason || null,
+    };
+    db.profiles[cleanUsn] = created;
+    return created;
+  }
+  return null;
+}
+
+// Express 4 safe async wrapper so rejected promises ALWAYS reach the global error handler
+const asyncHandler = (fn) => (req, res, next) => {
+  Promise.resolve(fn(req, res, next)).catch(next);
+};
+
+// Role guards
+const anyAdmin = [requireAuth, requireRole(...ADMIN_ROLES)];
+const gateStaff = [requireAuth, requireRole('Warden', 'AO')];
+
+app.disable('x-powered-by');
+app.set('trust proxy', 1);
+
+// 1. Security Headers
+app.use(securityHeadersMiddleware);
+
+// 2. Restricted CORS
+app.use(
+  cors({
+    origin: (origin, callback) => {
+      if (isAllowedOrigin(origin)) {
+        callback(null, true);
+      } else {
+        callback(new Error('CORS origin not allowed'));
+      }
+    },
+    methods: ['GET', 'POST', 'PUT', 'DELETE', 'OPTIONS'],
+    allowedHeaders: ['Content-Type', 'Accept', 'Authorization'],
+    credentials: true,
+    maxAge: 600,
+  })
+);
+
+// 3. Body size limits & strict JSON parsing
+app.use(express.json({ limit: '2mb', strict: true }));
+
+// 4. Prototype-pollution & control-character sanitization
+app.use(sanitizeMiddleware);
+
+// 5. Global API Rate Limiting
+app.use('/api', createRateLimiter({ windowMs: 60 * 1000, max: 240 }));
+
+// 6. Privacy-safe Request Logger
 app.use((req, res, next) => {
-  console.log(`[${new Date().toISOString()}] ${req.method} ${req.url}`);
+  console.log(`[${new Date().toISOString()}] ${req.method} ${req.path} (${getClientIp(req)})`);
   next();
 });
 
-// 1. Health check
+// Helper to run atomic read-modify-write safely with audit logging
+function executeMutation(fn) {
+  return withDbLock(async () => {
+    const db = readDb();
+    const result = await fn(db);
+    // Avoid disk writes and backup churn when a guard rejects the request (403/404/409/400)
+    if (result && typeof result.status === 'number' && result.status >= 400 && !result.forceWrite) {
+      return result;
+    }
+    writeDb(db);
+    return result;
+  });
+}
+
+// =========================================================
+// 1. HEALTH & INTEGRITY STATUS
+// =========================================================
 app.get('/api/health', (req, res) => {
+  const integrity = getIntegrityStatus();
   res.json({
-    status: 'online',
+    status: integrity.healthy ? 'online' : 'degraded',
     timestamp: new Date().toISOString(),
     service: 'AIETNEST Hostel Management Backend API',
-    version: '1.0.0',
+    version: '2.1.0-secure',
+    security: {
+      authRequiredForAdmin: true,
+      authRequiredForStudent: true,
+      gateStaffRequired: true,
+      checksumProtectedDb: true,
+      atomicWrites: true,
+      uuidRecordIds: true,
+    },
+    integrity: {
+      healthy: integrity.healthy,
+      schemaVersion: integrity.schemaVersion,
+      backupCount: integrity.backupCount,
+      lastCheckedAt: integrity.lastCheckedAt,
+    },
   });
 });
 
-// 2. User Profile
-app.get('/api/profile', (req, res) => {
-  const db = readDb();
-  res.json(db.profile);
+// =========================================================
+// 2. AUTHENTICATION (Admin + Student, scrypt + HMAC-SHA256)
+// =========================================================
+const authLimiter = createRateLimiter({
+  windowMs: 15 * 60 * 1000,
+  max: 25,
+  message: 'Too many authentication attempts. Please try again later.',
 });
 
-app.put('/api/profile', (req, res) => {
-  const db = readDb();
-  db.profile = { ...db.profile, ...req.body };
-  writeDb(db);
-  res.json(db.profile);
+app.post(
+  '/api/auth/admin/login',
+  authLimiter,
+  asyncHandler(async (req, res) => {
+    const ip = getClientIp(req);
+    const email = clampString(req.body?.email, 160).toLowerCase();
+    const password = typeof req.body?.password === 'string' ? req.body.password : '';
+    const requestedRole = clampString(req.body?.role, 20);
+
+    if (!email || !password) {
+      return res.status(400).json({ error: 'Email and password are required.' });
+    }
+    if (!isValidEmail(email)) {
+      return res.status(400).json({ error: 'Invalid email format.' });
+    }
+    if (requestedRole && !ADMIN_ROLES.includes(requestedRole)) {
+      return res.status(400).json({ error: 'Invalid administrative desk selected.' });
+    }
+
+    const rateKey = `admin:${ip}:${email}`;
+    const rate = checkLoginRateLimit(rateKey);
+    if (!rate.allowed) {
+      await executeMutation((db) => {
+        appendAuditLog(db, {
+          actor: email,
+          role: requestedRole || 'unknown',
+          action: 'ADMIN_LOGIN_LOCKED_OUT',
+          outcome: 'DENIED',
+          ip,
+          details: `Rate limit lockout active (${rate.retryAfterSec}s remaining).`,
+        });
+      });
+      return res.status(429).json({
+        error: `Account temporarily locked due to repeated failed attempts. Retry in ${Math.ceil(rate.retryAfterSec / 60)} min.`,
+        retryAfterSec: rate.retryAfterSec,
+      });
+    }
+
+    const matchedRole = ADMIN_ROLES.find((r) => ADMIN_USERS[r].email === email);
+    const user = matchedRole ? ADMIN_USERS[matchedRole] : null;
+    const passwordOk = user ? verifyPassword(password, user.passwordHash) : false;
+
+    if (!user || !passwordOk) {
+      recordFailedLogin(rateKey);
+      const updatedRate = checkLoginRateLimit(rateKey);
+      await executeMutation((db) => {
+        appendAuditLog(db, {
+          actor: email,
+          role: requestedRole || 'unknown',
+          action: 'ADMIN_LOGIN_FAILED',
+          outcome: 'DENIED',
+          ip,
+          details: `Invalid credentials. Remaining attempts: ${updatedRate.remainingAttempts}.`,
+        });
+      });
+      return res.status(401).json({
+        error: 'Invalid email or password.',
+        remainingAttempts: updatedRate.remainingAttempts,
+      });
+    }
+
+    if (requestedRole && user.role !== requestedRole) {
+      await executeMutation((db) => {
+        appendAuditLog(db, {
+          actor: email,
+          role: user.role,
+          action: 'ADMIN_LOGIN_WRONG_DESK',
+          outcome: 'DENIED',
+          ip,
+          details: `Attempted to sign into ${requestedRole} desk using ${user.role} credentials.`,
+        });
+      });
+      return res.status(403).json({
+        error: `These credentials are authorized for ${user.roleName}, not the ${requestedRole} desk.`,
+      });
+    }
+
+    clearLoginAttempts(rateKey);
+    const { token, expiresAt } = signToken(user);
+
+    await executeMutation((db) => {
+      appendAuditLog(db, {
+        actor: user.email,
+        role: user.role,
+        action: 'ADMIN_LOGIN_SUCCESS',
+        outcome: 'SUCCESS',
+        ip,
+        details: `${user.roleName} session issued.`,
+      });
+    });
+
+    res.json({
+      token,
+      expiresAt,
+      user: {
+        role: user.role,
+        roleName: user.roleName,
+        adminName: user.adminName,
+        department: user.department,
+        email: user.email,
+      },
+    });
+  })
+);
+
+app.post(
+  '/api/auth/student/login',
+  authLimiter,
+  asyncHandler(async (req, res) => {
+    const ip = getClientIp(req);
+    const usn = clampString(req.body?.usn, 20).toUpperCase();
+    const password = typeof req.body?.password === 'string' ? req.body.password : '';
+
+    if (!usn || !password) {
+      return res.status(400).json({ error: 'USN and password are required.' });
+    }
+    if (!isValidUsn(usn)) {
+      return res.status(400).json({ error: 'Invalid USN format.' });
+    }
+
+    const rateKey = `student:${ip}:${usn}`;
+    const rate = checkLoginRateLimit(rateKey);
+    if (!rate.allowed) {
+      await executeMutation((db) => {
+        appendAuditLog(db, {
+          actor: usn,
+          role: 'Student',
+          action: 'STUDENT_LOGIN_LOCKED_OUT',
+          outcome: 'DENIED',
+          ip,
+          details: `Rate limit lockout active (${rate.retryAfterSec}s remaining).`,
+        });
+      });
+      return res.status(429).json({
+        error: `Account temporarily locked due to repeated failed attempts. Retry in ${Math.ceil(rate.retryAfterSec / 60)} min.`,
+        retryAfterSec: rate.retryAfterSec,
+      });
+    }
+
+    const studentAuth = STUDENT_USERS.get(usn) || null;
+    const passwordOk = studentAuth ? verifyPassword(password, studentAuth.passwordHash) : false;
+
+    if (!studentAuth || !passwordOk) {
+      recordFailedLogin(rateKey);
+      const updatedRate = checkLoginRateLimit(rateKey);
+      await executeMutation((db) => {
+        appendAuditLog(db, {
+          actor: usn,
+          role: 'Student',
+          action: 'STUDENT_LOGIN_FAILED',
+          outcome: 'DENIED',
+          ip,
+          details: `Invalid credentials. Remaining attempts: ${updatedRate.remainingAttempts}.`,
+        });
+      });
+      return res.status(401).json({
+        error: 'Invalid USN or password.',
+        remainingAttempts: updatedRate.remainingAttempts,
+      });
+    }
+
+    clearLoginAttempts(rateKey);
+    const { token, expiresAt } = signToken(studentAuth);
+    const profile = await executeMutation((db) => {
+      const p = getOrCreateStudentProfile(db, usn);
+      appendAuditLog(db, {
+        actor: usn,
+        role: 'Student',
+        action: 'STUDENT_LOGIN_SUCCESS',
+        outcome: 'SUCCESS',
+        ip,
+      });
+      return p;
+    });
+
+    res.json({
+      token,
+      expiresAt,
+      user: {
+        role: 'Student',
+        usn: studentAuth.usn,
+        name: profile?.name || studentAuth.name,
+        email: studentAuth.email,
+      },
+      profile,
+    });
+  })
+);
+
+app.get('/api/auth/me', requireAuth, (req, res) => {
+  if (req.user.role === 'Student') {
+    const student = STUDENT_USERS.get(req.user.usn);
+    return res.json({
+      role: 'Student',
+      usn: req.user.usn,
+      name: student?.name || req.user.name,
+      email: student?.email || req.user.email,
+      expiresAt: new Date(req.user.exp).toISOString(),
+    });
+  }
+  const user = ADMIN_USERS[req.user.role];
+  if (!user) return res.status(401).json({ error: 'Invalid session role.' });
+  res.json({
+    role: user.role,
+    roleName: user.roleName,
+    adminName: user.adminName,
+    department: user.department,
+    email: user.email,
+    expiresAt: new Date(req.user.exp).toISOString(),
+  });
 });
 
-// 3. Outings
-app.get('/api/outings', (req, res) => {
+app.post(
+  '/api/auth/logout',
+  asyncHandler(async (req, res) => {
+    const token = extractBearerToken(req);
+    const payload = token ? verifyToken(token) : null;
+    if (payload) {
+      revokeToken(payload);
+      await executeMutation((db) => {
+        appendAuditLog(db, {
+          actor: payload.sub,
+          role: payload.role,
+          action: 'LOGOUT',
+          outcome: 'SUCCESS',
+          ip: getClientIp(req),
+        });
+      });
+    }
+    res.json({ success: true });
+  })
+);
+
+// Admin Audit Log & Integrity Endpoints (Strictly AO only)
+app.get('/api/admin/audit-logs', requireAuth, requireRole('AO'), (req, res) => {
   const db = readDb();
-  const usn = req.query.usn || db.profile.usn;
-  const filtered = db.outings.filter((o) => o.usn === usn);
+  const limit = Math.min(Math.max(parseInt(req.query.limit, 10) || 100, 1), 500);
+  res.json((db.auditLogs || []).slice(0, limit));
+});
+
+app.get('/api/admin/integrity', requireAuth, requireRole('AO'), (req, res) => {
+  res.json(getIntegrityStatus());
+});
+
+// =========================================================
+// 3. USER PROFILE (Authenticated & Scoped to Token USN)
+// =========================================================
+app.get('/api/profile', requireAuth, (req, res) => {
+  const db = readDb();
+  const targetUsn = resolveScopedUsn(req, req.query.usn);
+  if (!targetUsn) {
+    return res.status(400).json({ error: 'Provide a valid ?usn= parameter.' });
+  }
+  const profile = getOrCreateStudentProfile(db, targetUsn);
+  if (!profile) {
+    return res.status(404).json({ error: 'Student profile not found.' });
+  }
+  res.json(profile);
+});
+
+app.put(
+  '/api/profile',
+  requireAuth,
+  requireRole('Student'),
+  asyncHandler(async (req, res) => {
+    // STRICT allowlist — students can NEVER modify usn, role, leavesCount, isOutingBlocked, outingBlockReason, or activeDeviceId
+    const updates = pickAllowed(req.body, [
+      'name',
+      'branch',
+      'mail',
+      'contactNumber',
+      'guardianContact',
+      'hostelBlock',
+      'roomNumber',
+      'avatarUri',
+    ]);
+
+    if (updates.mail !== undefined && !isValidEmail(updates.mail)) {
+      return res.status(400).json({ error: 'Invalid email address.' });
+    }
+    if (updates.contactNumber !== undefined && !isValidPhone(updates.contactNumber)) {
+      return res.status(400).json({ error: 'Invalid contact phone number.' });
+    }
+    if (updates.guardianContact !== undefined && !isValidPhone(updates.guardianContact)) {
+      return res.status(400).json({ error: 'Invalid guardian phone number.' });
+    }
+    if (updates.avatarUri !== undefined && updates.avatarUri !== null && !isSafeUri(updates.avatarUri)) {
+      return res.status(400).json({ error: 'Unsafe or oversized avatar URI.' });
+    }
+
+    if (updates.name !== undefined) updates.name = clampString(updates.name, 100);
+    if (updates.branch !== undefined) updates.branch = clampString(updates.branch, 100);
+    if (updates.hostelBlock !== undefined) updates.hostelBlock = clampString(updates.hostelBlock, 80);
+    if (updates.roomNumber !== undefined) updates.roomNumber = clampString(updates.roomNumber, 20);
+
+    const result = await executeMutation((db) => {
+      const profile = getOrCreateStudentProfile(db, req.user.usn);
+      if (!profile) return { status: 404, body: { error: 'Student profile not found.' } };
+
+      const updated = { ...profile, ...updates };
+      db.profiles[req.user.usn] = updated;
+      if (db.profile && String(db.profile.usn).toUpperCase() === req.user.usn) {
+        db.profile = updated;
+      }
+
+      appendAuditLog(db, {
+        actor: req.user.usn,
+        role: 'Student',
+        action: 'PROFILE_UPDATED',
+        targetType: 'profile',
+        targetId: req.user.usn,
+        outcome: 'SUCCESS',
+        ip: getClientIp(req),
+        details: `Fields updated: ${Object.keys(updates).join(', ') || 'none'}`,
+      });
+      return { status: 200, body: updated };
+    });
+
+    res.status(result.status).json(result.body);
+  })
+);
+
+// =========================================================
+// 4. OUTINGS (Token-Scoped + Server Holidays + Gate Staff Auth)
+// =========================================================
+app.get('/api/outings', requireAuth, (req, res) => {
+  const db = readDb();
+  const targetUsn = resolveScopedUsn(req, req.query.usn);
+  if (req.user.role === 'Student') {
+    return res.json((db.outings || []).filter((o) => String(o.usn).toUpperCase() === targetUsn));
+  }
+  const filtered = targetUsn
+    ? (db.outings || []).filter((o) => String(o.usn).toUpperCase() === targetUsn)
+    : db.outings || [];
   res.json(filtered);
 });
 
-app.get('/api/outings/active', (req, res) => {
+app.get('/api/outings/active', requireAuth, (req, res) => {
   const db = readDb();
-  const usn = req.query.usn || db.profile.usn;
-  const active = db.outings.find(
-    (o) => o.usn === usn && (o.status === 'Outpass Generated' || o.status === 'Exited Gate')
-  ) || null;
+  const targetUsn = resolveScopedUsn(req, req.query.usn);
+  if (!targetUsn) {
+    return res.status(400).json({ error: 'Provide a valid ?usn= parameter.' });
+  }
+  const active =
+    (db.outings || []).find(
+      (o) =>
+        String(o.usn).toUpperCase() === targetUsn &&
+        (o.status === 'Outpass Generated' || o.status === 'Exited Gate')
+    ) || null;
   res.json(active);
 });
 
-app.post('/api/outings', (req, res) => {
-  const db = readDb();
-  const profile = db.profile;
+app.post(
+  '/api/outings',
+  requireAuth,
+  requireRole('Student'),
+  asyncHandler(async (req, res) => {
+    const outDate = isValidDateString(req.body?.outDate)
+      ? req.body.outDate
+      : new Date().toISOString().split('T')[0];
 
-  if (profile.isOutingBlocked) {
-    return res.status(403).json({
-      error: `Outing privileges suspended: ${profile.outingBlockReason || 'Curfew violation'}`,
+    // Server decides holiday status — never trust client!
+    const holidayMatch = findGovtHoliday(outDate, outDate);
+    const isGovtHolidayOuting = Boolean(holidayMatch);
+
+    const result = await executeMutation((db) => {
+      const profile = getOrCreateStudentProfile(db, req.user.usn);
+      if (!profile) {
+        return { status: 404, body: { error: 'Student profile not found.' } };
+      }
+      if (profile.isOutingBlocked) {
+        return {
+          status: 403,
+          body: {
+            error: `Outing privileges suspended: ${profile.outingBlockReason || 'Curfew violation'}`,
+          },
+        };
+      }
+
+      const outingId = generateRecordId('OUT');
+      const regId = `REG-OUT-${req.user.usn}-${crypto.randomUUID().slice(0, 8).toUpperCase()}`;
+      const outpassToken = generateSecureToken('OP', 6);
+
+      const newOuting = {
+        id: outingId,
+        registrationId: regId,
+        barcode: `*${regId}*`,
+        usn: req.user.usn,
+        studentName: profile.name,
+        roomNumber: profile.roomNumber,
+        hostelBlock: profile.hostelBlock,
+        outingType: isGovtHolidayOuting
+          ? 'Govt Holiday Outing'
+          : clampString(req.body?.outingType, 60, 'Regular Outing'),
+        outDate,
+        outTime: clampString(req.body?.outTime, 20, '09:00 AM'),
+        expectedInTime: isGovtHolidayOuting
+          ? '02:00 PM'
+          : clampString(req.body?.expectedInTime, 20, '04:00 PM'),
+        destination: clampString(req.body?.destination, 160, 'Local City Center'),
+        purpose: clampString(req.body?.purpose, 400, 'General outing'),
+        contactNumber: isValidPhone(req.body?.contactNumber)
+          ? req.body.contactNumber
+          : profile.contactNumber,
+        emergencyContact: isValidPhone(req.body?.emergencyContact)
+          ? req.body.emergencyContact
+          : profile.guardianContact,
+        appliedAt: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
+        status: 'Outpass Generated',
+        outpassToken,
+        qrCodeValue: `AIETNEST-${outpassToken}-${req.user.usn}`,
+        isGovtHolidayOuting,
+        movementHistory: [],
+      };
+
+      db.outings.unshift(newOuting);
+      db.notifications.unshift({
+        id: generateRecordId('NOTIF'),
+        usn: req.user.usn,
+        title: 'Outpass Approved & Generated',
+        message: `Your ${isGovtHolidayOuting ? 'Holiday' : 'Hostel'} Outpass #${newOuting.outpassToken} is ready for gate scan. Return by ${newOuting.expectedInTime}.`,
+        timestamp: 'Just now',
+        read: false,
+      });
+
+      appendAuditLog(db, {
+        actor: req.user.usn,
+        role: 'Student',
+        action: 'OUTING_CREATED',
+        targetType: 'outing',
+        targetId: outingId,
+        outcome: 'SUCCESS',
+        ip: getClientIp(req),
+      });
+
+      return { status: 201, body: newOuting };
     });
+
+    res.status(result.status).json(result.body);
+  })
+);
+
+// Outing Gate Exit Scan (Strictly Gate Staff: Warden / AO)
+app.put(
+  '/api/outings/:id/exit',
+  gateStaff,
+  asyncHandler(async (req, res) => {
+    const result = await executeMutation((db) => {
+      const outing = (db.outings || []).find((o) => o.id === req.params.id);
+      if (!outing) return { status: 404, body: { error: 'Outing not found' } };
+      if (outing.status !== 'Outpass Generated') {
+        return {
+          status: 409,
+          body: { error: `Invalid state transition: Outing is already "${outing.status}".` },
+        };
+      }
+
+      const nowTime = new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+      outing.status = 'Exited Gate';
+      outing.checkOutTime = nowTime;
+      outing.checkOutTimestamp = Date.now();
+      outing.checkOutGate = clampString(req.body?.gate, 80, 'Campus Main Gate 1');
+      outing.checkOutGuard = req.user.name;
+
+      if (!Array.isArray(outing.movementHistory)) outing.movementHistory = [];
+      outing.movementHistory.push({
+        id: generateRecordId('EVT-OUT'),
+        action: 'Check Out',
+        timestamp: `Today ${nowTime}`,
+        checkOutTimestamp: outing.checkOutTimestamp,
+        gate: outing.checkOutGate,
+        guardName: outing.checkOutGuard,
+        remarks: 'Outpass barcode verified. Student exited campus.',
+        barcode: outing.barcode,
+        usn: outing.usn,
+      });
+
+      if (!Array.isArray(db.gateLogs)) db.gateLogs = [];
+      db.gateLogs.unshift({
+        id: generateRecordId('GLOG'),
+        registrationId: outing.registrationId || `REG-${outing.id}`,
+        barcode: outing.barcode || `*REG-${outing.id}*`,
+        usn: outing.usn,
+        studentName: outing.studentName,
+        roomNumber: outing.roomNumber,
+        type: 'Outing',
+        destination: outing.destination,
+        action: 'Check Out',
+        timestamp: `${new Date().toISOString().split('T')[0]} ${nowTime}`,
+        station: outing.checkOutGate,
+        guardName: outing.checkOutGuard,
+        remarks: 'Outpass barcode verified at gate. Student exited campus.',
+      });
+
+      appendAuditLog(db, {
+        actor: req.user.sub,
+        role: req.user.role,
+        action: 'OUTING_CHECK_OUT',
+        targetType: 'outing',
+        targetId: outing.id,
+        outcome: 'SUCCESS',
+        ip: getClientIp(req),
+      });
+
+      return { status: 200, body: outing };
+    });
+
+    res.status(result.status).json(result.body);
+  })
+);
+
+// Outing Gate Return Scan (Strictly Gate Staff: Warden / AO)
+app.put(
+  '/api/outings/:id/return',
+  gateStaff,
+  asyncHandler(async (req, res) => {
+    const result = await executeMutation((db) => {
+      const outing = (db.outings || []).find((o) => o.id === req.params.id);
+      if (!outing) return { status: 404, body: { error: 'Outing not found' } };
+      if (outing.status !== 'Exited Gate') {
+        return {
+          status: 409,
+          body: { error: `Invalid state transition: Outing is currently "${outing.status}".` },
+        };
+      }
+
+      const nowTime = new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+      outing.status = 'Returned & Closed';
+      outing.checkInTime = nowTime;
+      outing.checkInGate = clampString(req.body?.gate, 80, 'Campus Main Gate 1');
+      outing.checkInGuard = req.user.name;
+
+      if (!Array.isArray(outing.movementHistory)) outing.movementHistory = [];
+      outing.movementHistory.push({
+        id: generateRecordId('EVT-OUT'),
+        action: 'Check In',
+        timestamp: `Today ${nowTime}`,
+        gate: outing.checkInGate,
+        guardName: outing.checkInGuard,
+        remarks: 'Return barcode scanned. Hosteller checked in safely.',
+        barcode: outing.barcode,
+        usn: outing.usn,
+      });
+
+      if (!Array.isArray(db.gateLogs)) db.gateLogs = [];
+      db.gateLogs.unshift({
+        id: generateRecordId('GLOG'),
+        registrationId: outing.registrationId || `REG-${outing.id}`,
+        barcode: outing.barcode || `*REG-${outing.id}*`,
+        usn: outing.usn,
+        studentName: outing.studentName,
+        roomNumber: outing.roomNumber,
+        type: 'Outing',
+        destination: outing.destination,
+        action: 'Check In',
+        timestamp: `${new Date().toISOString().split('T')[0]} ${nowTime}`,
+        station: outing.checkInGate,
+        guardName: outing.checkInGuard,
+        remarks: 'Return barcode scanned. Hosteller checked in safely before curfew.',
+      });
+
+      appendAuditLog(db, {
+        actor: req.user.sub,
+        role: req.user.role,
+        action: 'OUTING_CHECK_IN',
+        targetType: 'outing',
+        targetId: outing.id,
+        outcome: 'SUCCESS',
+        ip: getClientIp(req),
+      });
+
+      return { status: 200, body: outing };
+    });
+
+    res.status(result.status).json(result.body);
+  })
+);
+
+// =========================================================
+// 5. LEAVES & HOMEPASSES (Server Holiday Check & Date Math!)
+// =========================================================
+app.get('/api/leaves', requireAuth, (req, res) => {
+  const db = readDb();
+  const targetUsn = resolveScopedUsn(req, req.query.usn);
+  if (req.user.role === 'Student') {
+    return res.json((db.leaves || []).filter((l) => String(l.usn).toUpperCase() === targetUsn));
   }
-
-  const {
-    outingType = 'Regular Outing',
-    outDate = new Date().toISOString().split('T')[0],
-    outTime = '09:00 AM',
-    expectedInTime = req.body.isGovtHolidayOuting ? '02:00 PM' : '04:00 PM',
-    destination = 'Local City Center',
-    purpose = 'General outing',
-    contactNumber = profile.contactNumber,
-    emergencyContact = profile.guardianContact,
-    isGovtHolidayOuting = false,
-  } = req.body;
-
-  const idNum = Math.floor(1000 + Math.random() * 9000);
-  const outingId = `OUT-${idNum}`;
-  const regId = `REG-OUT-${profile.usn}-${idNum}`;
-
-  const newOuting = {
-    id: outingId,
-    registrationId: regId,
-    barcode: `*${regId}*`,
-    usn: profile.usn,
-    studentName: profile.name,
-    roomNumber: profile.roomNumber,
-    hostelBlock: profile.hostelBlock,
-    outingType: isGovtHolidayOuting ? 'Govt Holiday Outing' : outingType,
-    outDate,
-    outTime,
-    expectedInTime: isGovtHolidayOuting ? '02:00 PM' : expectedInTime,
-    destination,
-    purpose,
-    contactNumber,
-    emergencyContact,
-    appliedAt: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
-    status: 'Outpass Generated',
-    outpassToken: `OP-${Math.floor(10000 + Math.random() * 90000)}`,
-    qrCodeValue: `AIETNEST-OP-${idNum}-${profile.usn}`,
-    isGovtHolidayOuting,
-    movementHistory: [],
-  };
-
-  db.outings.unshift(newOuting);
-
-  // Add confirmation notification
-  db.notifications.unshift({
-    id: `NOTIF-${Date.now()}`,
-    usn: profile.usn,
-    title: 'Outpass Approved & Generated',
-    message: `Your ${isGovtHolidayOuting ? 'Holiday' : 'Hostel'} Outpass #${newOuting.outpassToken} is ready for gate scan. Return by ${newOuting.expectedInTime}.`,
-    timestamp: 'Just now',
-    read: false,
-  });
-
-  writeDb(db);
-  res.status(201).json(newOuting);
-});
-
-// Outing Gate Exit Scan
-app.put('/api/outings/:id/exit', (req, res) => {
-  const db = readDb();
-  const outing = db.outings.find((o) => o.id === req.params.id);
-  if (!outing) return res.status(404).json({ error: 'Outing not found' });
-
-  const nowTime = new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
-  outing.status = 'Exited Gate';
-  outing.checkOutTime = nowTime;
-  outing.checkOutGate = req.body.gate || 'Campus Main Gate 1';
-  outing.checkOutGuard = req.body.guard || 'Security Guard Ramu';
-
-  outing.movementHistory.push({
-    id: `EVT-OUT-${Date.now()}`,
-    action: 'Check Out',
-    timestamp: `Today ${nowTime}`,
-    gate: outing.checkOutGate,
-    guardName: outing.checkOutGuard,
-    remarks: 'Outpass barcode verified. Student exited campus.',
-    barcode: outing.barcode,
-    usn: outing.usn,
-  });
-
-  if (!db.gateLogs) db.gateLogs = [];
-  db.gateLogs.unshift({
-    id: `GLOG-${Date.now()}`,
-    registrationId: outing.registrationId || `REG-${outing.id}`,
-    barcode: outing.barcode || `*REG-${outing.id}*`,
-    usn: outing.usn,
-    studentName: outing.studentName,
-    roomNumber: outing.roomNumber,
-    type: 'Outing',
-    destination: outing.destination,
-    action: 'Check Out',
-    timestamp: `${new Date().toISOString().split('T')[0]} ${nowTime}`,
-    station: outing.checkOutGate,
-    guardName: outing.checkOutGuard,
-    remarks: 'Outpass barcode verified at gate. Student exited campus.',
-  });
-
-  writeDb(db);
-  res.json(outing);
-});
-
-// Outing Gate Return Scan
-app.put('/api/outings/:id/return', (req, res) => {
-  const db = readDb();
-  const outing = db.outings.find((o) => o.id === req.params.id);
-  if (!outing) return res.status(404).json({ error: 'Outing not found' });
-
-  const nowTime = new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
-  outing.status = 'Returned & Closed';
-  outing.checkInTime = nowTime;
-  outing.checkInGate = req.body.gate || 'Campus Main Gate 1';
-  outing.checkInGuard = req.body.guard || 'Security Guard Ramu';
-
-  outing.movementHistory.push({
-    id: `EVT-OUT-${Date.now()}`,
-    action: 'Check In',
-    timestamp: `Today ${nowTime}`,
-    gate: outing.checkInGate,
-    guardName: outing.checkInGuard,
-    remarks: 'Return barcode scanned. Hosteller checked in safely.',
-    barcode: outing.barcode,
-    usn: outing.usn,
-  });
-
-  if (!db.gateLogs) db.gateLogs = [];
-  db.gateLogs.unshift({
-    id: `GLOG-${Date.now()}`,
-    registrationId: outing.registrationId || `REG-${outing.id}`,
-    barcode: outing.barcode || `*REG-${outing.id}*`,
-    usn: outing.usn,
-    studentName: outing.studentName,
-    roomNumber: outing.roomNumber,
-    type: 'Outing',
-    destination: outing.destination,
-    action: 'Check In',
-    timestamp: `${new Date().toISOString().split('T')[0]} ${nowTime}`,
-    station: outing.checkInGate,
-    guardName: outing.checkInGuard,
-    remarks: 'Return barcode scanned. Hosteller checked in safely before curfew.',
-  });
-
-  writeDb(db);
-  res.json(outing);
-});
-
-// 4. Leaves & Homepasses
-app.get('/api/leaves', (req, res) => {
-  const db = readDb();
-  const usn = req.query.usn || db.profile.usn;
-  const filtered = db.leaves.filter((l) => l.usn === usn);
+  const filtered = targetUsn
+    ? (db.leaves || []).filter((l) => String(l.usn).toUpperCase() === targetUsn)
+    : db.leaves || [];
   res.json(filtered);
 });
 
-app.post('/api/leaves', (req, res) => {
+app.post(
+  '/api/leaves',
+  requireAuth,
+  requireRole('Student'),
+  asyncHandler(async (req, res) => {
+    const startDate = req.body?.startDate;
+    const endDate = req.body?.endDate;
+    if (!isValidDateString(startDate) || !isValidDateString(endDate)) {
+      return res.status(400).json({ error: 'Valid startDate and endDate (YYYY-MM-DD) are required.' });
+    }
+    if (endDate < startDate) {
+      return res.status(400).json({ error: 'endDate cannot be earlier than startDate.' });
+    }
+    if (req.body?.medicalDocumentUri && !isSafeUri(req.body.medicalDocumentUri)) {
+      return res.status(400).json({ error: 'Invalid or unsafe medical document URI.' });
+    }
+
+    // FIX #3: Calculate leave length strictly from dates on the server (never trust client totalDays!)
+    const totalDaysRaw = calculateLeaveDaysFromDates(startDate, endDate);
+    if (!Number.isFinite(totalDaysRaw) || totalDaysRaw < 1 || totalDaysRaw > 120) {
+      return res.status(400).json({ error: 'Leave duration must be between 1 and 120 days.' });
+    }
+
+    const startSession = req.body?.startSession === 'Evening' ? 'Evening' : 'Morning';
+    const returnSession = req.body?.returnSession === 'Evening' ? 'Evening' : 'Morning';
+
+    // FIX #2: Decide govt holiday strictly on the server (never trust client isGovtHoliday!)
+    const holidayMatch = findGovtHoliday(startDate, endDate);
+    const isGovtHoliday = Boolean(holidayMatch);
+    const holidayName = holidayMatch ? holidayMatch.name : '';
+    const chargedDays = calculateChargedDaysServer(totalDaysRaw, startSession, returnSession, isGovtHoliday);
+
+    const ALLOWED_LEAVE_TYPES = [
+      'Home Visit',
+      'Medical',
+      'Academic / Hackathon',
+      'Personal / Emergency',
+    ];
+    const leaveType = ALLOWED_LEAVE_TYPES.includes(req.body?.leaveType)
+      ? req.body.leaveType
+      : 'Home Visit';
+
+    const result = await executeMutation((db) => {
+      const profile = getOrCreateStudentProfile(db, req.user.usn);
+      if (!profile) {
+        return { status: 404, body: { error: 'Student profile not found.' } };
+      }
+
+      const isAutoApproved = isGovtHoliday;
+      const status = isAutoApproved ? 'Approved' : 'Pending';
+      const leaveId = generateRecordId('LV');
+      const regId = `REG-LV-${req.user.usn}-${crypto.randomUUID().slice(0, 8).toUpperCase()}`;
+      const gateToken = isAutoApproved ? generateSecureToken('TK-HP', 6) : undefined;
+
+      const newLeave = {
+        id: leaveId,
+        registrationId: regId,
+        barcode: `*${regId}*`,
+        usn: req.user.usn,
+        studentName: profile.name,
+        roomNumber: profile.roomNumber,
+        leaveType,
+        startDate,
+        endDate,
+        startSession,
+        returnSession,
+        totalDays: totalDaysRaw,
+        reason: clampString(req.body?.reason, 500, 'Visiting home'),
+        destination: clampString(req.body?.destination, 160, 'Home'),
+        appliedDate: new Date().toISOString().split('T')[0],
+        status,
+        gateToken,
+        tokenGeneratedAt: isAutoApproved ? new Date().toISOString() : undefined,
+        isGovtHoliday,
+        holidayName,
+        chargedDays,
+        isAutoApproved,
+        isEmergency: false,
+        medicalDocumentUri: req.body?.medicalDocumentUri || undefined,
+        medicalDocumentName: clampString(req.body?.medicalDocumentName, 120) || undefined,
+        movementHistory: [],
+      };
+
+      db.leaves.unshift(newLeave);
+      db.notifications.unshift({
+        id: generateRecordId('NOTIF'),
+        usn: req.user.usn,
+        title: isGovtHoliday ? 'Holiday Homepass Approved' : 'Leave Application Submitted',
+        message: isGovtHoliday
+          ? `Your Holiday Homepass (${holidayName}) has been auto-sanctioned with 0 quota days used.`
+          : `Your ${totalDaysRaw}-day leave request (${startDate} to ${endDate}) has been forwarded for approval.`,
+        timestamp: 'Just now',
+        read: false,
+      });
+
+      appendAuditLog(db, {
+        actor: req.user.usn,
+        role: 'Student',
+        action: 'LEAVE_APPLIED',
+        targetType: 'leave',
+        targetId: leaveId,
+        outcome: 'SUCCESS',
+        ip: getClientIp(req),
+        details: `${totalDaysRaw}d (govtHoliday=${isGovtHoliday})`,
+      });
+
+      return { status: 201, body: newLeave };
+    });
+
+    res.status(result.status).json(result.body);
+  })
+);
+
+// Leave Gate Return Scan (Strictly Gate Staff + Only Approved Leaves!)
+app.put(
+  '/api/leaves/:id/return',
+  gateStaff,
+  asyncHandler(async (req, res) => {
+    const result = await executeMutation((db) => {
+      const leave = (db.leaves || []).find((l) => l.id === req.params.id);
+      if (!leave) return { status: 404, body: { error: 'Leave not found' } };
+      if (leave.status !== 'Approved') {
+        return {
+          status: 409,
+          body: { error: `Cannot mark return: leave status is "${leave.status}" (must be Approved).` },
+        };
+      }
+      if (leave.checkInTime) {
+        return { status: 409, body: { error: 'Leave has already been checked in and closed.' } };
+      }
+
+      const nowTime = new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+      leave.checkInTime = `${nowTime} (${new Date().toISOString().split('T')[0]})`;
+      leave.checkInGate = clampString(req.body?.gate, 80, 'Campus Main Gate 2');
+      leave.checkInGuard = req.user.name;
+
+      if (!Array.isArray(leave.movementHistory)) leave.movementHistory = [];
+      leave.movementHistory.push({
+        id: generateRecordId('EVT-LV'),
+        action: 'Check In',
+        timestamp: `${new Date().toISOString().split('T')[0]} ${nowTime}`,
+        gate: leave.checkInGate,
+        guardName: leave.checkInGuard,
+        remarks: 'Student checked in from leave. Outpass closed.',
+        barcode: leave.barcode,
+        usn: leave.usn,
+      });
+
+      if (!Array.isArray(db.gateLogs)) db.gateLogs = [];
+      db.gateLogs.unshift({
+        id: generateRecordId('GLOG'),
+        registrationId: leave.registrationId || `REG-${leave.id}`,
+        barcode: leave.barcode || `*REG-${leave.id}*`,
+        usn: leave.usn,
+        studentName: leave.studentName,
+        roomNumber: leave.roomNumber,
+        type: 'Leave',
+        destination: leave.destination || 'Home',
+        action: 'Check In',
+        timestamp: `${new Date().toISOString().split('T')[0]} ${nowTime}`,
+        station: leave.checkInGate,
+        guardName: leave.checkInGuard,
+        remarks: 'Student checked in from approved leave.',
+      });
+
+      appendAuditLog(db, {
+        actor: req.user.sub,
+        role: req.user.role,
+        action: 'LEAVE_CHECK_IN',
+        targetType: 'leave',
+        targetId: leave.id,
+        outcome: 'SUCCESS',
+        ip: getClientIp(req),
+      });
+
+      return { status: 200, body: leave };
+    });
+
+    res.status(result.status).json(result.body);
+  })
+);
+
+// =========================================================
+// 6. NOTIFICATIONS (Authenticated & Scoped)
+// =========================================================
+app.get('/api/notifications', requireAuth, (req, res) => {
   const db = readDb();
-  const profile = db.profile;
-
-  const {
-    leaveType = 'Home Visit',
-    startDate,
-    endDate,
-    startSession = 'Morning',
-    returnSession = 'Evening',
-    totalDays = 1,
-    reason = 'Visiting home',
-    destination = 'Home',
-    isGovtHoliday = false,
-    holidayName = '',
-    isEmergency = false,
-  } = req.body;
-
-  const idNum = Math.floor(1000 + Math.random() * 9000);
-  const leaveId = `LV-${idNum}`;
-  const regId = `REG-LV-${profile.usn}-${idNum}`;
-
-  const isAutoApproved = isGovtHoliday || isEmergency;
-  const status = isAutoApproved ? 'Approved' : 'Pending';
-  const gateToken = isAutoApproved ? `TK-${Math.floor(10000 + Math.random() * 90000)}` : undefined;
-
-  const newLeave = {
-    id: leaveId,
-    registrationId: regId,
-    barcode: `*${regId}*`,
-    usn: profile.usn,
-    studentName: profile.name,
-    roomNumber: profile.roomNumber,
-    leaveType,
-    startDate,
-    endDate,
-    startSession,
-    returnSession,
-    totalDays: Number(totalDays),
-    reason,
-    destination,
-    appliedDate: new Date().toISOString().split('T')[0],
-    status,
-    gateToken,
-    tokenGeneratedAt: isAutoApproved ? new Date().toISOString() : undefined,
-    isGovtHoliday: !!isGovtHoliday,
-    holidayName,
-    chargedDays: isGovtHoliday ? 0 : Number(totalDays),
-    isAutoApproved,
-    isEmergency: !!isEmergency,
-    movementHistory: [],
-  };
-
-  if (!isGovtHoliday && isAutoApproved) {
-    profile.leavesCount = (profile.leavesCount || 0) + Number(totalDays);
+  const targetUsn = resolveScopedUsn(req, req.query.usn);
+  if (req.user.role === 'Student') {
+    return res.json(
+      (db.notifications || []).filter((n) => String(n.usn || '').toUpperCase() === targetUsn)
+    );
   }
-
-  db.leaves.unshift(newLeave);
-
-  db.notifications.unshift({
-    id: `NOTIF-${Date.now()}`,
-    usn: profile.usn,
-    title: isGovtHoliday ? 'Holiday Homepass Approved' : 'Leave Application Submitted',
-    message: isGovtHoliday
-      ? `Your Holiday Homepass has been auto-sanctioned with 0 quota days used.`
-      : `Your leave request for ${startDate} to ${endDate} has been forwarded for approval.`,
-    timestamp: 'Just now',
-    read: false,
-  });
-
-  writeDb(db);
-  res.status(201).json(newLeave);
+  res.json(
+    targetUsn
+      ? (db.notifications || []).filter((n) => String(n.usn || '').toUpperCase() === targetUsn)
+      : db.notifications || []
+  );
 });
 
-// Leave Gate Return Scan
-app.put('/api/leaves/:id/return', (req, res) => {
+app.put(
+  '/api/notifications/mark-read',
+  requireAuth,
+  asyncHandler(async (req, res) => {
+    const targetUsn = resolveScopedUsn(req, req.query.usn);
+    await executeMutation((db) => {
+      if (!Array.isArray(db.notifications)) db.notifications = [];
+      db.notifications.forEach((n) => {
+        if (!targetUsn || String(n.usn || '').toUpperCase() === targetUsn) {
+          n.read = true;
+        }
+      });
+    });
+    res.json({ success: true });
+  })
+);
+
+// =========================================================
+// 7. GRIEVANCES (Authenticated & Scoped)
+// =========================================================
+app.get('/api/grievances', requireAuth, (req, res) => {
   const db = readDb();
-  const leave = db.leaves.find((l) => l.id === req.params.id);
-  if (!leave) return res.status(404).json({ error: 'Leave not found' });
-
-  const nowTime = new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
-  leave.checkInTime = `${nowTime} (${new Date().toISOString().split('T')[0]})`;
-  leave.checkInGate = req.body.gate || 'Campus Main Gate 2';
-  leave.checkInGuard = req.body.guard || 'Head Guard Somanna';
-
-  leave.movementHistory.push({
-    id: `EVT-LV-${Date.now()}`,
-    action: 'Check In',
-    timestamp: `${new Date().toISOString().split('T')[0]} ${nowTime}`,
-    gate: leave.checkInGate,
-    guardName: leave.checkInGuard,
-    remarks: 'Student checked in from leave. Outpass closed.',
-    barcode: leave.barcode,
-    usn: leave.usn,
-  });
-
-  writeDb(db);
-  res.json(leave);
-});
-
-// 5. Notifications
-app.get('/api/notifications', (req, res) => {
-  const db = readDb();
-  res.json(db.notifications);
-});
-
-app.put('/api/notifications/mark-read', (req, res) => {
-  const db = readDb();
-  db.notifications.forEach((n) => { n.read = true; });
-  writeDb(db);
-  res.json({ success: true });
-});
-
-// 6. Grievances
-app.get('/api/grievances', (req, res) => {
-  const db = readDb();
+  if (req.user.role === 'Student') {
+    return res.json(
+      (db.grievances || []).filter((g) => String(g.usn || '').toUpperCase() === req.user.usn)
+    );
+  }
   res.json(db.grievances || []);
 });
 
-app.post('/api/grievances', (req, res) => {
-  const db = readDb();
-  if (!db.grievances) db.grievances = [];
-  const profile = db.profile || {};
-  const newTicket = {
-    id: `GRV-${Math.floor(200 + Math.random() * 800)}`,
-    usn: req.body.usn || profile.usn || '1RV22CS089',
-    roomNumber: req.body.roomNumber || profile.roomNumber || 'B-304',
-    category: req.body.category || 'General',
-    description: req.body.description || '',
-    photoUri: req.body.photoUri || undefined,
-    urgency: req.body.urgency || 'Medium',
-    status: 'Submitted',
-    createdAt: new Date().toISOString().replace('T', ' ').substring(0, 16),
-    adminRemark: 'Ticket lodged with live photo verification. Dispatched to maintenance.',
-  };
-  db.grievances.unshift(newTicket);
-  writeDb(db);
-  res.status(201).json(newTicket);
-});
+app.post(
+  '/api/grievances',
+  requireAuth,
+  requireRole('Student'),
+  asyncHandler(async (req, res) => {
+    if (req.body?.photoUri && !isSafeUri(req.body.photoUri)) {
+      return res.status(400).json({ error: 'Unsafe or oversized photo URI.' });
+    }
+    const description = clampString(req.body?.description, 1000);
+    if (!description) {
+      return res.status(400).json({ error: 'Grievance description is required.' });
+    }
 
-// 7. Mess Food Ratings & Live Photo Inspections
-app.get('/api/mess/ratings', (req, res) => {
+    const ALLOWED_URGENCY = ['Low', 'Medium', 'High', 'Emergency'];
+    const ticket = await executeMutation((db) => {
+      if (!Array.isArray(db.grievances)) db.grievances = [];
+      const profile = getOrCreateStudentProfile(db, req.user.usn) || {};
+      const newTicket = {
+        id: generateRecordId('GRV'),
+        usn: req.user.usn,
+        roomNumber: clampString(req.body?.roomNumber, 20, profile.roomNumber || ''),
+        category: clampString(req.body?.category, 60, 'General'),
+        description,
+        photoUri: req.body?.photoUri || undefined,
+        urgency: ALLOWED_URGENCY.includes(req.body?.urgency) ? req.body.urgency : 'Medium',
+        status: 'Submitted',
+        createdAt: new Date().toISOString().replace('T', ' ').substring(0, 16),
+        adminRemark: 'Ticket lodged. Dispatched to maintenance.',
+      };
+      db.grievances.unshift(newTicket);
+      return newTicket;
+    });
+
+    res.status(201).json(ticket);
+  })
+);
+
+// =========================================================
+// 8. MESS FOOD RATINGS (Authenticated)
+// =========================================================
+app.get('/api/mess/ratings', requireAuth, (req, res) => {
   const db = readDb();
+  if (req.user.role === 'Student') {
+    return res.json(
+      (db.messRatings || []).filter((r) => String(r.usn || '').toUpperCase() === req.user.usn)
+    );
+  }
   res.json(db.messRatings || []);
 });
 
-app.post('/api/mess/ratings', (req, res) => {
-  const db = readDb();
-  if (!db.messRatings) db.messRatings = [];
-  const profile = db.profile || {};
-  const newRating = {
-    id: `MESS-${Date.now()}`,
-    usn: req.body.usn || profile.usn || '1RV22CS089',
-    studentName: req.body.studentName || profile.name || 'Aditya Sharma',
-    roomNumber: req.body.roomNumber || profile.roomNumber || 'B-304',
-    mealType: req.body.mealType || 'Lunch',
-    rating: Number(req.body.rating) || 5,
-    feedback: req.body.feedback || '',
-    photoUri: req.body.photoUri || undefined,
-    date: new Date().toISOString().split('T')[0],
-    createdAt: new Date().toISOString().replace('T', ' ').substring(0, 16),
-  };
-  db.messRatings.unshift(newRating);
-  writeDb(db);
-  res.status(201).json(newRating);
-});
+app.post(
+  '/api/mess/ratings',
+  requireAuth,
+  requireRole('Student'),
+  asyncHandler(async (req, res) => {
+    const ratingNum = Number(req.body?.rating);
+    if (!Number.isFinite(ratingNum) || ratingNum < 1 || ratingNum > 5) {
+      return res.status(400).json({ error: 'Rating must be between 1 and 5.' });
+    }
+    if (req.body?.photoUri && !isSafeUri(req.body.photoUri)) {
+      return res.status(400).json({ error: 'Unsafe or oversized photo URI.' });
+    }
 
-// 8. Gate Movement Check-In & Check-Out Logs
-app.get('/api/gate-logs', (req, res) => {
+    const newRating = await executeMutation((db) => {
+      if (!Array.isArray(db.messRatings)) db.messRatings = [];
+      const profile = getOrCreateStudentProfile(db, req.user.usn) || {};
+      const entry = {
+        id: generateRecordId('MESS'),
+        usn: req.user.usn,
+        studentName: profile.name || req.user.name,
+        roomNumber: profile.roomNumber || '',
+        mealType: clampString(req.body?.mealType, 40, 'Lunch'),
+        rating: Math.round(ratingNum),
+        feedback: clampString(req.body?.feedback, 600),
+        photoUri: req.body?.photoUri || undefined,
+        date: new Date().toISOString().split('T')[0],
+        createdAt: new Date().toISOString().replace('T', ' ').substring(0, 16),
+      };
+      db.messRatings.unshift(entry);
+      return entry;
+    });
+
+    res.status(201).json(newRating);
+  })
+);
+
+// =========================================================
+// 9. GATE LOGS (Read: Scoped | Write: Strictly Gate Staff!)
+// =========================================================
+app.get('/api/gate-logs', requireAuth, (req, res) => {
   const db = readDb();
+  const targetUsn = resolveScopedUsn(req, req.query.usn);
   let logs = db.gateLogs || [];
-  if (req.query.usn) {
-    logs = logs.filter((l) => l.usn.toLowerCase() === req.query.usn.toLowerCase());
+  if (req.user.role === 'Student') {
+    logs = logs.filter((l) => String(l.usn || '').toUpperCase() === targetUsn);
+  } else if (targetUsn) {
+    logs = logs.filter((l) => String(l.usn || '').toUpperCase() === targetUsn);
   }
   res.json(logs);
 });
 
-app.post('/api/gate-logs', (req, res) => {
-  const db = readDb();
-  if (!db.gateLogs) db.gateLogs = [];
-  const profile = db.profile || {};
-  const newLog = {
-    id: `GLOG-${Date.now()}`,
-    registrationId: req.body.registrationId || `REG-${Date.now()}`,
-    barcode: req.body.barcode || `*REG-${Date.now()}*`,
-    usn: req.body.usn || profile.usn || '1RV22CS089',
-    studentName: req.body.studentName || profile.name || 'Aditya Sharma',
-    roomNumber: req.body.roomNumber || profile.roomNumber || 'B-304',
-    type: req.body.type || 'Outing',
-    destination: req.body.destination || '',
-    action: req.body.action || 'Check Out',
-    timestamp: new Date().toISOString().replace('T', ' ').substring(0, 16),
-    station: req.body.station || 'Campus Main Gate 1',
-    guardName: req.body.guardName || 'Security Guard Ramu',
-    remarks: req.body.remarks || 'Barcode scan logged.',
-    isLate: !!req.body.isLate,
-  };
-  db.gateLogs.unshift(newLog);
-  writeDb(db);
-  res.status(201).json(newLog);
-});
+app.post(
+  '/api/gate-logs',
+  gateStaff,
+  asyncHandler(async (req, res) => {
+    const usn = clampString(req.body?.usn, 20).toUpperCase();
+    if (!isValidUsn(usn)) {
+      return res.status(400).json({ error: 'Valid student USN is required.' });
+    }
+    const action = req.body?.action === 'Check In' ? 'Check In' : 'Check Out';
 
-// 9. AO Special Petitions (Fees Delay, Mess Bill Reduction, Study Certificate, Marks Card)
-// Only Administrative Officer (AO) has executive authority to approve
-app.get('/api/ao/petitions', (req, res) => {
+    const entry = await executeMutation((db) => {
+      if (!Array.isArray(db.gateLogs)) db.gateLogs = [];
+      const profile = getOrCreateStudentProfile(db, usn) || {};
+      const newLog = {
+        id: generateRecordId('GLOG'),
+        registrationId: clampString(req.body?.registrationId, 64, generateRecordId('REG')),
+        barcode: clampString(req.body?.barcode, 64, `*${usn}*`),
+        usn,
+        studentName: profile.name || clampString(req.body?.studentName, 100, usn),
+        roomNumber: profile.roomNumber || clampString(req.body?.roomNumber, 20, ''),
+        type: ['Outing', 'Leave', 'Resident Pass'].includes(req.body?.type) ? req.body.type : 'Outing',
+        destination: clampString(req.body?.destination, 160),
+        action,
+        timestamp: new Date().toISOString().replace('T', ' ').substring(0, 16),
+        station: clampString(req.body?.station, 80, 'Campus Main Gate 1'),
+        guardName: req.user.name,
+        remarks: clampString(req.body?.remarks, 300, 'Barcode scan logged.'),
+        isLate: Boolean(req.body?.isLate),
+      };
+      db.gateLogs.unshift(newLog);
+      appendAuditLog(db, {
+        actor: req.user.sub,
+        role: req.user.role,
+        action: 'GATE_LOG_RECORDED',
+        targetType: 'gateLog',
+        targetId: newLog.id,
+        outcome: 'SUCCESS',
+        ip: getClientIp(req),
+        details: `${action} for ${usn}`,
+      });
+      return newLog;
+    });
+
+    res.status(201).json(entry);
+  })
+);
+
+// =========================================================
+// 10. AO SPECIAL PETITIONS (Scoped Read | Strictly AO Approval)
+// =========================================================
+app.get('/api/ao/petitions', requireAuth, (req, res) => {
   const db = readDb();
   let list = db.aoPetitions || [];
-  if (req.query.usn) {
-    list = list.filter((p) => p.usn.toUpperCase() === req.query.usn.trim().toUpperCase());
+  if (req.user.role === 'Student') {
+    list = list.filter((p) => String(p.usn || '').toUpperCase() === req.user.usn);
+  } else if (req.user.role !== 'AO') {
+    return res.status(403).json({ error: 'Access denied. Only AO or the owning student may view petitions.' });
+  } else if (req.query.usn && isValidUsn(req.query.usn)) {
+    const clean = req.query.usn.trim().toUpperCase();
+    list = list.filter((p) => String(p.usn || '').toUpperCase() === clean);
   }
   res.json(list);
 });
 
-app.post('/api/ao/petitions', (req, res) => {
-  const db = readDb();
-  if (!db.aoPetitions) db.aoPetitions = [];
+app.post(
+  '/api/ao/petitions',
+  requireAuth,
+  requireRole('Student'),
+  asyncHandler(async (req, res) => {
+    const ALLOWED_TYPES = [
+      'Fees Delay Permission',
+      'Mess Bill Reduction',
+      'Study Certificate',
+      'Marks Card / Grade Transcript',
+    ];
+    const type = ALLOWED_TYPES.includes(req.body?.type) ? req.body.type : 'Fees Delay Permission';
+    const reason = clampString(req.body?.reason, 1000);
+    if (!reason) {
+      return res.status(400).json({ error: 'Petition reason is required.' });
+    }
 
-  const newPetition = {
-    id: `AO-PET-${Date.now().toString().slice(-5)}`,
-    usn: req.body.usn || db.profile?.usn || '1RV22CS089',
-    studentName: req.body.studentName || db.profile?.name || 'Aditya Sharma',
-    roomNumber: req.body.roomNumber || db.profile?.roomNumber || 'B-304',
-    hostelBlock: req.body.hostelBlock || 'Cauvery Block B-3',
-    type: req.body.type || 'Fees Delay Permission',
-    reason: req.body.reason || '',
-    requestedDate: new Date().toISOString().split('T')[0],
-    expectedPaymentDate: req.body.expectedPaymentDate || undefined,
-    reductionDays: req.body.reductionDays ? Number(req.body.reductionDays) : undefined,
-    purpose: req.body.purpose || undefined,
-    targetSemester: req.body.targetSemester ? Number(req.body.targetSemester) : undefined,
-    status: 'Pending AO Approval',
-  };
+    const newPetition = await executeMutation((db) => {
+      if (!Array.isArray(db.aoPetitions)) db.aoPetitions = [];
+      const profile = getOrCreateStudentProfile(db, req.user.usn) || {};
+      const petition = {
+        id: generateRecordId('AO-PET'),
+        usn: req.user.usn,
+        studentName: profile.name || req.user.name,
+        roomNumber: profile.roomNumber || '',
+        hostelBlock: profile.hostelBlock || '',
+        type,
+        reason,
+        requestedDate: new Date().toISOString().split('T')[0],
+        expectedPaymentDate: isValidDateString(req.body?.expectedPaymentDate)
+          ? req.body.expectedPaymentDate
+          : undefined,
+        reductionDays:
+          req.body?.reductionDays !== undefined
+            ? Math.min(Math.max(Number(req.body.reductionDays) || 1, 1), 90)
+            : undefined,
+        purpose: clampString(req.body?.purpose, 200) || undefined,
+        targetSemester:
+          req.body?.targetSemester !== undefined
+            ? Math.min(Math.max(Math.round(Number(req.body.targetSemester) || 1), 1), 8)
+            : undefined,
+        status: 'Pending AO Approval',
+      };
 
-  db.aoPetitions.unshift(newPetition);
+      db.aoPetitions.unshift(petition);
+      db.notifications.unshift({
+        id: generateRecordId('NOTIF'),
+        usn: petition.usn,
+        title: `Petition Submitted: ${petition.type}`,
+        message: `Your application (${petition.id}) for ${petition.type} has been forwarded to the Administrative Officer (AO Desk). Only the AO can review and sanction this request.`,
+        timestamp: 'Just now',
+        read: false,
+      });
+      return petition;
+    });
 
-  if (!db.notifications) db.notifications = [];
-  db.notifications.unshift({
-    id: `NOTIF-${Date.now()}`,
-    usn: newPetition.usn,
-    title: `Petition Submitted: ${newPetition.type}`,
-    message: `Your application (${newPetition.id}) for ${newPetition.type} has been forwarded to the Administrative Officer (AO Desk). Only the AO can review and sanction this request.`,
-    timestamp: 'Just now',
-    read: false,
-  });
+    res.status(201).json(newPetition);
+  })
+);
 
-  writeDb(db);
-  res.status(201).json(newPetition);
-});
+app.put(
+  '/api/ao/petitions/:id/approve',
+  requireAuth,
+  requireRole('AO'),
+  asyncHandler(async (req, res) => {
+    const result = await executeMutation((db) => {
+      const petition = (db.aoPetitions || []).find((p) => p.id === req.params.id);
+      if (!petition) return { status: 404, body: { error: 'Petition not found' } };
+      if (petition.status !== 'Pending AO Approval') {
+        return { status: 409, body: { error: `Petition already processed (${petition.status}).` } };
+      }
 
-app.put('/api/ao/petitions/:id/approve', (req, res) => {
-  const db = readDb();
-  if (!db.aoPetitions) return res.status(404).json({ error: 'No petitions found' });
+      const refNumber =
+        clampString(req.body?.certificateRefNumber, 60) ||
+        `AIET/AO/${crypto.randomUUID().slice(0, 8).toUpperCase()}`;
+      const aoRemarks = clampString(
+        req.body?.aoRemarks,
+        500,
+        'Approved by Administrative Officer with institutional compliance.'
+      );
 
-  const petition = db.aoPetitions.find((p) => p.id === req.params.id);
-  if (!petition) return res.status(404).json({ error: 'Petition not found' });
+      petition.status = 'Approved by AO';
+      petition.aoRemarks = aoRemarks;
+      petition.approvedDate = new Date().toISOString().split('T')[0];
+      petition.certificateRefNumber = refNumber;
+      petition.dispatchedDocumentTitle =
+        petition.type === 'Study Certificate'
+          ? `Official_Study_Certificate_${petition.usn}.pdf`
+          : petition.type === 'Marks Card / Grade Transcript'
+          ? `Verified_Transcript_Sem${petition.targetSemester || 4}_${petition.usn}.pdf`
+          : undefined;
 
-  const refNumber = req.body.certificateRefNumber || `AIET/AO/${Date.now().toString().slice(-6)}`;
-  const aoRemarks = req.body.aoRemarks || 'Approved by Administrative Officer with institutional compliance.';
+      db.notifications.unshift({
+        id: generateRecordId('NOTIF'),
+        usn: petition.usn,
+        title: `AO Approved: ${petition.type}`,
+        message: `Your request for ${petition.type} (Ref: ${refNumber}) has been sanctioned by the Administrative Officer.`,
+        timestamp: 'Just now',
+        read: false,
+      });
 
-  petition.status = 'Approved by AO';
-  petition.aoRemarks = aoRemarks;
-  petition.approvedDate = new Date().toISOString().split('T')[0];
-  petition.certificateRefNumber = refNumber;
-  petition.dispatchedDocumentTitle =
-    petition.type === 'Study Certificate'
-      ? `Official_Study_Certificate_${petition.usn}.pdf`
-      : petition.type === 'Marks Card / Grade Transcript'
-      ? `Verified_Transcript_Sem${petition.targetSemester || 4}_${petition.usn}.pdf`
-      : undefined;
+      appendAuditLog(db, {
+        actor: req.user.sub,
+        role: req.user.role,
+        action: 'AO_PETITION_APPROVED',
+        targetType: 'aoPetition',
+        targetId: petition.id,
+        outcome: 'SUCCESS',
+        ip: getClientIp(req),
+        details: `Ref: ${refNumber}`,
+      });
 
-  if (!db.notifications) db.notifications = [];
-  db.notifications.unshift({
-    id: `NOTIF-${Date.now()}`,
-    usn: petition.usn,
-    title: `AO Approved: ${petition.type}`,
-    message: `Your request for ${petition.type} (Ref: ${refNumber}) has been sanctioned by the Administrative Officer. Official document/permission is now live.`,
-    timestamp: 'Just now',
-    read: false,
-  });
+      return { status: 200, body: { success: true, petition } };
+    });
 
-  writeDb(db);
-  res.json({ success: true, petition });
-});
+    res.status(result.status).json(result.body);
+  })
+);
 
-app.put('/api/ao/petitions/:id/reject', (req, res) => {
-  const db = readDb();
-  if (!db.aoPetitions) return res.status(404).json({ error: 'No petitions found' });
+app.put(
+  '/api/ao/petitions/:id/reject',
+  requireAuth,
+  requireRole('AO'),
+  asyncHandler(async (req, res) => {
+    const result = await executeMutation((db) => {
+      const petition = (db.aoPetitions || []).find((p) => p.id === req.params.id);
+      if (!petition) return { status: 404, body: { error: 'Petition not found' } };
+      if (petition.status !== 'Pending AO Approval') {
+        return { status: 409, body: { error: `Petition already processed (${petition.status}).` } };
+      }
 
-  const petition = db.aoPetitions.find((p) => p.id === req.params.id);
-  if (!petition) return res.status(404).json({ error: 'Petition not found' });
+      const aoRemarks = clampString(
+        req.body?.aoRemarks,
+        500,
+        'Declined by Administrative Officer after institutional compliance review.'
+      );
+      petition.status = 'Rejected by AO';
+      petition.aoRemarks = aoRemarks;
+      petition.approvedDate = new Date().toISOString().split('T')[0];
 
-  const aoRemarks = req.body.aoRemarks || 'Declined by Administrative Officer after institutional compliance review.';
-  petition.status = 'Rejected by AO';
-  petition.aoRemarks = aoRemarks;
-  petition.approvedDate = new Date().toISOString().split('T')[0];
+      db.notifications.unshift({
+        id: generateRecordId('NOTIF'),
+        usn: petition.usn,
+        title: `Petition Rejected: ${petition.type}`,
+        message: `Your request for ${petition.type} was declined by the Administrative Officer.\nReason: "${aoRemarks}"`,
+        timestamp: 'Just now',
+        read: false,
+      });
 
-  if (!db.notifications) db.notifications = [];
-  db.notifications.unshift({
-    id: `NOTIF-${Date.now()}`,
-    usn: petition.usn,
-    title: `Petition Rejected: ${petition.type}`,
-    message: `Your request for ${petition.type} was declined by the Administrative Officer.\nReason: "${aoRemarks}"`,
-    timestamp: 'Just now',
-    read: false,
-  });
+      appendAuditLog(db, {
+        actor: req.user.sub,
+        role: req.user.role,
+        action: 'AO_PETITION_REJECTED',
+        targetType: 'aoPetition',
+        targetId: petition.id,
+        outcome: 'SUCCESS',
+        ip: getClientIp(req),
+      });
 
-  writeDb(db);
-  res.json({ success: true, petition });
-});
+      return { status: 200, body: { success: true, petition } };
+    });
 
-// 10. Admin Leaves Management (Warden <=5d, SWO 5-8d, HOD 8-10d, AO Emergency/Coupon)
-app.get('/api/admin/leaves', (req, res) => {
+    res.status(result.status).json(result.body);
+  })
+);
+
+// =========================================================
+// 11. ADMIN LEAVES MANAGEMENT (Strict Role & Day-Limit RBAC!)
+// =========================================================
+function checkLeaveTierAuthorization(role, days) {
+  if (role === 'Warden' && days > 5) {
+    return 'Warden may only process leaves up to 5 days.';
+  }
+  if (role === 'SWO' && days > 8) {
+    return 'SWO may only process leaves up to 8 days.';
+  }
+  if (role === 'HOD' && days > 10) {
+    return 'HOD may only process leaves up to 10 days. Leaves over 10 days require AO sanction.';
+  }
+  return null;
+}
+
+app.get('/api/admin/leaves', anyAdmin, (req, res) => {
   const db = readDb();
   res.json(db.leaves || []);
 });
 
-app.put('/api/admin/leaves/:id/approve', (req, res) => {
-  const db = readDb();
-  const leave = db.leaves.find((l) => l.id === req.params.id);
-  if (!leave) return res.status(404).json({ error: 'Leave not found' });
+app.put(
+  '/api/admin/leaves/:id/approve',
+  anyAdmin,
+  asyncHandler(async (req, res) => {
+    const result = await executeMutation((db) => {
+      const leave = (db.leaves || []).find((l) => l.id === req.params.id);
+      if (!leave) return { status: 404, body: { error: 'Leave not found' } };
+      if (leave.status === 'Approved') {
+        return { status: 409, body: { error: 'Leave is already approved.' } };
+      }
+      if (leave.status === 'Rejected') {
+        return { status: 409, body: { error: 'Cannot approve an already rejected leave.' } };
+      }
 
-  const { approverRole = 'Warden', approverName = 'Hostel Authority', remarks = 'Sanctioned' } = req.body;
-  const token = `TK-${Math.floor(10000 + Math.random() * 90000)}`;
+      // Compute days from stored dates (fallback to stored totalDays only if dates missing)
+      const days =
+        isValidDateString(leave.startDate) && isValidDateString(leave.endDate)
+          ? calculateLeaveDaysFromDates(leave.startDate, leave.endDate)
+          : Number(leave.totalDays) || 1;
+      leave.totalDays = days;
 
-  leave.status = 'Approved';
-  leave.gateToken = token;
-  leave.tokenGeneratedAt = new Date().toISOString();
+      const approverRole = req.user.role;
+      const approverName = req.user.name;
+      const tierError = checkLeaveTierAuthorization(approverRole, days);
+      if (tierError) {
+        return { status: 403, body: { error: tierError } };
+      }
 
-  if (!leave.approvalSteps) leave.approvalSteps = [];
-  leave.approvalSteps.push({
-    role: approverRole,
-    status: 'Approved',
-    approverName,
-    timestamp: new Date().toISOString(),
-    remarks,
-  });
+      const remarks = clampString(req.body?.remarks, 400, 'Sanctioned');
+      const token = generateSecureToken('TK', 6);
 
-  if (!db.notifications) db.notifications = [];
-  db.notifications.unshift({
-    id: `NOTIF-${Date.now()}`,
-    usn: leave.usn,
-    title: `Leave Sanctioned by ${approverRole}`,
-    message: `Your leave application (${leave.id}) has been approved by ${approverName}.\nGate Pass Token: ${token}.\nRemarks: "${remarks}"`,
-    timestamp: 'Just now',
-    read: false,
-  });
+      leave.status = 'Approved';
+      leave.gateToken = token;
+      leave.tokenGeneratedAt = new Date().toISOString();
 
-  writeDb(db);
-  res.json({ success: true, leave });
-});
+      if (!Array.isArray(leave.approvalSteps)) leave.approvalSteps = [];
+      leave.approvalSteps.push({
+        role: approverRole,
+        status: 'Approved',
+        approverName,
+        timestamp: new Date().toISOString(),
+        remarks,
+      });
 
-app.put('/api/admin/leaves/:id/reject', (req, res) => {
-  const db = readDb();
-  const leave = db.leaves.find((l) => l.id === req.params.id);
-  if (!leave) return res.status(404).json({ error: 'Leave not found' });
+      const ownerProfile = getOrCreateStudentProfile(db, leave.usn);
+      if (!leave.isGovtHoliday && ownerProfile) {
+        ownerProfile.leavesCount =
+          (ownerProfile.leavesCount || 0) + (Number(leave.chargedDays ?? days) || 0);
+        if (db.profile && String(db.profile.usn).toUpperCase() === String(leave.usn).toUpperCase()) {
+          db.profile.leavesCount = ownerProfile.leavesCount;
+        }
+      }
 
-  const { approverRole = 'Authority', approverName = 'Admin', remarks = 'Rejected' } = req.body;
-  leave.status = 'Rejected';
+      db.notifications.unshift({
+        id: generateRecordId('NOTIF'),
+        usn: leave.usn,
+        title: `Leave Sanctioned by ${approverRole}`,
+        message: `Your leave application (${leave.id}) has been approved by ${approverName}.\nGate Pass Token: ${token}.\nRemarks: "${remarks}"`,
+        timestamp: 'Just now',
+        read: false,
+      });
 
-  if (!leave.approvalSteps) leave.approvalSteps = [];
-  leave.approvalSteps.push({
-    role: approverRole,
-    status: 'Rejected',
-    approverName,
-    timestamp: new Date().toISOString(),
-    remarks,
-  });
+      appendAuditLog(db, {
+        actor: req.user.sub,
+        role: approverRole,
+        action: 'LEAVE_APPROVED',
+        targetType: 'leave',
+        targetId: leave.id,
+        outcome: 'SUCCESS',
+        ip: getClientIp(req),
+        details: `Token issued for ${leave.usn} (${days}d)`,
+      });
 
-  if (!db.notifications) db.notifications = [];
-  db.notifications.unshift({
-    id: `NOTIF-${Date.now()}`,
-    usn: leave.usn,
-    title: `Leave Declined by ${approverRole}`,
-    message: `Your leave application (${leave.id}) was declined.\nReason: "${remarks}"`,
-    timestamp: 'Just now',
-    read: false,
-  });
+      return { status: 200, body: { success: true, leave } };
+    });
 
-  writeDb(db);
-  res.json({ success: true, leave });
-});
+    res.status(result.status).json(result.body);
+  })
+);
 
-// AO Emergency Leave Grant
-app.post('/api/admin/leaves/emergency', (req, res) => {
-  const db = readDb();
-  const { usn, reason, startDate, endDate, totalDays, destination, remarks } = req.body;
+app.put(
+  '/api/admin/leaves/:id/reject',
+  anyAdmin,
+  asyncHandler(async (req, res) => {
+    const result = await executeMutation((db) => {
+      const leave = (db.leaves || []).find((l) => l.id === req.params.id);
+      if (!leave) return { status: 404, body: { error: 'Leave not found' } };
+      if (leave.status === 'Approved' || leave.status === 'Rejected') {
+        return { status: 409, body: { error: `Leave already finalized (${leave.status}).` } };
+      }
 
-  const idNum = Math.floor(1000 + Math.random() * 9000);
-  const leaveId = `LV-EMG-${idNum}`;
-  const regId = `REG-EMG-${usn}-${idNum}`;
-  const gateToken = `TK-EMG-${Math.floor(10000 + Math.random() * 90000)}`;
+      const days =
+        isValidDateString(leave.startDate) && isValidDateString(leave.endDate)
+          ? calculateLeaveDaysFromDates(leave.startDate, leave.endDate)
+          : Number(leave.totalDays) || 1;
+      const approverRole = req.user.role;
+      const approverName = req.user.name;
+      const tierError = checkLeaveTierAuthorization(approverRole, days);
+      if (tierError) {
+        return { status: 403, body: { error: tierError } };
+      }
 
-  const emergencyLeave = {
-    id: leaveId,
-    registrationId: regId,
-    barcode: `*${regId}*`,
-    usn,
-    studentName: req.body.studentName || 'Hosteller',
-    roomNumber: req.body.roomNumber || 'Hostel Room',
-    leaveType: 'Emergency Leave (AO Sanctioned)',
-    startDate,
-    endDate,
-    totalDays: Number(totalDays) || 1,
-    reason,
-    destination,
-    appliedDate: new Date().toISOString().split('T')[0],
-    status: 'Approved',
-    gateToken,
-    tokenGeneratedAt: new Date().toISOString(),
-    isEmergency: true,
-    chargedDays: Number(totalDays) || 1,
-    isAutoApproved: true,
-    remarks: remarks || 'Sanctioned under AO emergency discretionary powers.',
-    movementHistory: [],
-  };
+      const remarks = clampString(req.body?.remarks, 400, 'Rejected');
 
-  if (!db.leaves) db.leaves = [];
-  db.leaves.unshift(emergencyLeave);
+      leave.status = 'Rejected';
+      if (!Array.isArray(leave.approvalSteps)) leave.approvalSteps = [];
+      leave.approvalSteps.push({
+        role: approverRole,
+        status: 'Rejected',
+        approverName,
+        timestamp: new Date().toISOString(),
+        remarks,
+      });
 
-  if (!db.notifications) db.notifications = [];
-  db.notifications.unshift({
-    id: `NOTIF-${Date.now()}`,
-    usn,
-    title: 'Emergency Leave Granted by AO',
-    message: `Immediate Gate Pass Token: ${gateToken}. Departure authorized for ${destination}.`,
-    timestamp: 'Just now',
-    read: false,
-  });
+      db.notifications.unshift({
+        id: generateRecordId('NOTIF'),
+        usn: leave.usn,
+        title: `Leave Declined by ${approverRole}`,
+        message: `Your leave application (${leave.id}) was declined.\nReason: "${remarks}"`,
+        timestamp: 'Just now',
+        read: false,
+      });
 
-  writeDb(db);
-  res.status(201).json(emergencyLeave);
-});
+      appendAuditLog(db, {
+        actor: req.user.sub,
+        role: approverRole,
+        action: 'LEAVE_REJECTED',
+        targetType: 'leave',
+        targetId: leave.id,
+        outcome: 'SUCCESS',
+        ip: getClientIp(req),
+      });
 
-// AO Duplicate / Compensation Pass
-app.post('/api/admin/leaves/duplicate-coupon', (req, res) => {
-  const db = readDb();
-  const { usn, startDate, startSession, departureTime, endDate, returnSession, expectedReturnTime, leaveType, reason, destination, remarks } = req.body;
+      return { status: 200, body: { success: true, leave } };
+    });
 
-  const idNum = Math.floor(1000 + Math.random() * 9000);
-  const couponNum = `AO-CUP-${Date.now().toString().slice(-5)}`;
-  const regId = `REG-CUP-${usn}-${idNum}`;
-  const gateToken = `TK-CUP-${Math.floor(10000 + Math.random() * 90000)}`;
+    res.status(result.status).json(result.body);
+  })
+);
 
-  const couponPass = {
-    id: `LV-CUP-${idNum}`,
-    duplicateCouponNumber: couponNum,
-    compensationPassNumber: couponNum,
-    registrationId: regId,
-    barcode: `*${regId}*`,
-    usn,
-    studentName: req.body.studentName || 'Hosteller',
-    roomNumber: req.body.roomNumber || 'Hostel Room',
-    leaveType: leaveType || 'Home Visit',
-    startDate,
-    endDate,
-    startSession: startSession || 'Evening',
-    departureTime: departureTime || '05:00 PM',
-    returnSession: returnSession || 'Morning',
-    expectedReturnTime: expectedReturnTime || '08:30 AM',
-    totalDays: 2,
-    chargedDays: 2,
-    reason,
-    destination: destination || 'Home',
-    appliedDate: new Date().toISOString().split('T')[0],
-    status: 'Approved',
-    gateToken,
-    tokenGeneratedAt: new Date().toISOString(),
-    isDuplicateCoupon: true,
-    isCompensationPass: true,
-    remarks: remarks || 'AO compensation pass overriding 2-day cutoff.',
-    movementHistory: [],
-  };
+// AO Emergency Leave Grant (Strictly AO)
+app.post(
+  '/api/admin/leaves/emergency',
+  requireAuth,
+  requireRole('AO'),
+  asyncHandler(async (req, res) => {
+    const usn = clampString(req.body?.usn, 20).toUpperCase();
+    if (!isValidUsn(usn)) return res.status(400).json({ error: 'Valid student USN is required.' });
+    if (!isValidDateString(req.body?.startDate) || !isValidDateString(req.body?.endDate)) {
+      return res.status(400).json({ error: 'Valid startDate and endDate (YYYY-MM-DD) are required.' });
+    }
+    if (req.body.endDate < req.body.startDate) {
+      return res.status(400).json({ error: 'endDate cannot be earlier than startDate.' });
+    }
 
-  if (!db.leaves) db.leaves = [];
-  db.leaves.unshift(couponPass);
+    const totalDays = calculateLeaveDaysFromDates(req.body.startDate, req.body.endDate);
+    if (totalDays < 1 || totalDays > 60) {
+      return res.status(400).json({ error: 'Emergency leave duration must be between 1 and 60 days.' });
+    }
 
-  if (!db.notifications) db.notifications = [];
-  db.notifications.unshift({
-    id: `NOTIF-${Date.now()}`,
-    usn,
-    title: 'AO Duplicate / Compensation Pass Sanctioned',
-    message: `Coupon #${couponNum} issued. Gate Pass Token: ${gateToken}. Departure permitted.`,
-    timestamp: 'Just now',
-    read: false,
-  });
+    const emergencyLeave = await executeMutation((db) => {
+      const leaveId = generateRecordId('LV-EMG');
+      const regId = `REG-EMG-${usn}-${crypto.randomUUID().slice(0, 8).toUpperCase()}`;
+      const gateToken = generateSecureToken('TK-EMG', 6);
+      const profile = getOrCreateStudentProfile(db, usn) || {};
 
-  writeDb(db);
-  res.status(201).json(couponPass);
-});
+      const record = {
+        id: leaveId,
+        registrationId: regId,
+        barcode: `*${regId}*`,
+        usn,
+        studentName: profile.name || clampString(req.body?.studentName, 100, 'Hosteller'),
+        roomNumber: profile.roomNumber || clampString(req.body?.roomNumber, 20, ''),
+        leaveType: 'Emergency Leave (AO Sanctioned)',
+        startDate: req.body.startDate,
+        endDate: req.body.endDate,
+        totalDays,
+        reason: clampString(req.body?.reason, 500, 'Emergency Leave'),
+        destination: clampString(req.body?.destination, 160, 'Home'),
+        appliedDate: new Date().toISOString().split('T')[0],
+        status: 'Approved',
+        gateToken,
+        tokenGeneratedAt: new Date().toISOString(),
+        isEmergency: true,
+        chargedDays: totalDays,
+        isAutoApproved: true,
+        remarks: clampString(req.body?.remarks, 400, 'Sanctioned under AO emergency discretionary powers.'),
+        movementHistory: [],
+      };
 
-// 11. SWO Outpass Privilege Controls (Lock Latecomers, Unlock Blocked Students)
-app.get('/api/admin/swo/blocked-students', (req, res) => {
+      if (!Array.isArray(db.leaves)) db.leaves = [];
+      db.leaves.unshift(record);
+      db.notifications.unshift({
+        id: generateRecordId('NOTIF'),
+        usn,
+        title: 'Emergency Leave Granted by AO',
+        message: `Immediate Gate Pass Token: ${gateToken}. Departure authorized for ${record.destination}.`,
+        timestamp: 'Just now',
+        read: false,
+      });
+
+      appendAuditLog(db, {
+        actor: req.user.sub,
+        role: req.user.role,
+        action: 'AO_EMERGENCY_LEAVE_GRANTED',
+        targetType: 'leave',
+        targetId: leaveId,
+        outcome: 'SUCCESS',
+        ip: getClientIp(req),
+        details: `USN: ${usn}, Days: ${totalDays}`,
+      });
+
+      return record;
+    });
+
+    res.status(201).json(emergencyLeave);
+  })
+);
+
+// AO Duplicate / Compensation Pass (Strictly AO)
+app.post(
+  '/api/admin/leaves/duplicate-coupon',
+  requireAuth,
+  requireRole('AO'),
+  asyncHandler(async (req, res) => {
+    const usn = clampString(req.body?.usn, 20).toUpperCase();
+    if (!isValidUsn(usn)) return res.status(400).json({ error: 'Valid student USN is required.' });
+    if (!isValidDateString(req.body?.startDate) || !isValidDateString(req.body?.endDate)) {
+      return res.status(400).json({ error: 'Valid startDate and endDate (YYYY-MM-DD) are required.' });
+    }
+    if (req.body.endDate < req.body.startDate) {
+      return res.status(400).json({ error: 'endDate cannot be earlier than startDate.' });
+    }
+
+    const totalDays = calculateLeaveDaysFromDates(req.body.startDate, req.body.endDate);
+    const startSession = req.body?.startSession === 'Morning' ? 'Morning' : 'Evening';
+    const returnSession = req.body?.returnSession === 'Evening' ? 'Evening' : 'Morning';
+    const chargedDays = calculateChargedDaysServer(totalDays, startSession, returnSession, false);
+
+    const couponPass = await executeMutation((db) => {
+      const leaveId = generateRecordId('LV-CUP');
+      const couponNum = `AO-CUP-${crypto.randomUUID().slice(0, 8).toUpperCase()}`;
+      const regId = `REG-CUP-${usn}-${crypto.randomUUID().slice(0, 8).toUpperCase()}`;
+      const gateToken = generateSecureToken('TK-CUP', 6);
+      const profile = getOrCreateStudentProfile(db, usn) || {};
+
+      const record = {
+        id: leaveId,
+        duplicateCouponNumber: couponNum,
+        compensationPassNumber: couponNum,
+        registrationId: regId,
+        barcode: `*${regId}*`,
+        usn,
+        studentName: profile.name || clampString(req.body?.studentName, 100, 'Hosteller'),
+        roomNumber: profile.roomNumber || clampString(req.body?.roomNumber, 20, ''),
+        leaveType: clampString(req.body?.leaveType, 60, 'Home Visit'),
+        startDate: req.body.startDate,
+        endDate: req.body.endDate,
+        startSession,
+        departureTime: clampString(req.body?.departureTime, 20, '05:00 PM'),
+        returnSession,
+        expectedReturnTime: clampString(req.body?.expectedReturnTime, 20, '08:30 AM'),
+        totalDays,
+        chargedDays,
+        reason: clampString(req.body?.reason, 500, 'Late leave compensation'),
+        destination: clampString(req.body?.destination, 160, 'Home'),
+        appliedDate: new Date().toISOString().split('T')[0],
+        status: 'Approved',
+        gateToken,
+        tokenGeneratedAt: new Date().toISOString(),
+        isDuplicateCoupon: true,
+        isCompensationPass: true,
+        remarks: clampString(req.body?.remarks, 400, 'AO compensation pass overriding 2-day cutoff.'),
+        movementHistory: [],
+      };
+
+      if (!Array.isArray(db.leaves)) db.leaves = [];
+      db.leaves.unshift(record);
+      db.notifications.unshift({
+        id: generateRecordId('NOTIF'),
+        usn,
+        title: 'AO Duplicate / Compensation Pass Sanctioned',
+        message: `Coupon #${couponNum} issued. Gate Pass Token: ${gateToken}. Departure permitted.`,
+        timestamp: 'Just now',
+        read: false,
+      });
+
+      appendAuditLog(db, {
+        actor: req.user.sub,
+        role: req.user.role,
+        action: 'AO_DUPLICATE_COUPON_ISSUED',
+        targetType: 'leave',
+        targetId: record.id,
+        outcome: 'SUCCESS',
+        ip: getClientIp(req),
+        details: `USN: ${usn}, Coupon: ${couponNum}`,
+      });
+
+      return record;
+    });
+
+    res.status(201).json(couponPass);
+  })
+);
+
+// =========================================================
+// 12. SWO OUTPASS PRIVILEGE CONTROLS (Strict Role Guards)
+// =========================================================
+app.get('/api/admin/swo/blocked-students', requireAuth, requireRole('SWO', 'Warden', 'AO'), (req, res) => {
   const db = readDb();
   res.json(db.blockedStudents || []);
 });
 
-app.post('/api/admin/swo/lock-outing', (req, res) => {
-  const db = readDb();
-  const { usn, reason } = req.body;
-  const cleanUsn = usn.trim().toUpperCase();
+app.post(
+  '/api/admin/swo/lock-outing',
+  requireAuth,
+  requireRole('SWO', 'AO'),
+  asyncHandler(async (req, res) => {
+    const cleanUsn = clampString(req.body?.usn, 20).toUpperCase();
+    if (!isValidUsn(cleanUsn)) return res.status(400).json({ error: 'Valid student USN is required.' });
 
-  if (!db.blockedStudents) db.blockedStudents = [];
-  const existing = db.blockedStudents.find((b) => b.usn === cleanUsn);
+    const blockedRecord = await executeMutation((db) => {
+      if (!Array.isArray(db.blockedStudents)) db.blockedStudents = [];
+      const existing = db.blockedStudents.find((b) => String(b.usn).toUpperCase() === cleanUsn);
 
-  const blockedRecord = {
-    usn: cleanUsn,
-    name: req.body.name || cleanUsn,
-    roomNumber: req.body.roomNumber || 'Hostel Room',
-    hostelBlock: req.body.hostelBlock || 'Hostel Block',
-    branch: req.body.branch || 'Engg',
-    reason: reason || 'Late return curfew breach (overdue check-in)',
-    blockedAt: new Date().toISOString().replace('T', ' ').substring(0, 16),
-  };
+      const record = {
+        usn: cleanUsn,
+        name: clampString(req.body?.name, 100, cleanUsn),
+        roomNumber: clampString(req.body?.roomNumber, 20, ''),
+        hostelBlock: clampString(req.body?.hostelBlock, 80, ''),
+        branch: clampString(req.body?.branch, 60, ''),
+        reason: clampString(req.body?.reason, 300, 'Late return curfew breach (overdue check-in)'),
+        blockedAt: new Date().toISOString().replace('T', ' ').substring(0, 16),
+      };
 
-  if (!existing) {
-    db.blockedStudents.unshift(blockedRecord);
-  }
+      if (!existing) {
+        db.blockedStudents.unshift(record);
+      }
 
-  if (db.profile && db.profile.usn === cleanUsn) {
-    db.profile.isOutingBlocked = true;
-    db.profile.outingBlockReason = blockedRecord.reason;
-  }
+      const ownerProfile = getOrCreateStudentProfile(db, cleanUsn);
+      if (ownerProfile) {
+        ownerProfile.isOutingBlocked = true;
+        ownerProfile.outingBlockReason = record.reason;
+      }
+      if (db.profile && String(db.profile.usn).toUpperCase() === cleanUsn) {
+        db.profile.isOutingBlocked = true;
+        db.profile.outingBlockReason = record.reason;
+      }
 
-  if (!db.notifications) db.notifications = [];
-  db.notifications.unshift({
-    id: `NOTIF-${Date.now()}`,
-    usn: cleanUsn,
-    title: 'Outpass Suspended by SWO',
-    message: `Your outing generation privileges have been suspended.\nReason: "${blockedRecord.reason}". Report to SWO Desk for clearance.`,
-    timestamp: 'Just now',
-    read: false,
-  });
+      db.notifications.unshift({
+        id: generateRecordId('NOTIF'),
+        usn: cleanUsn,
+        title: 'Outpass Suspended by SWO',
+        message: `Your outing generation privileges have been suspended.\nReason: "${record.reason}". Report to SWO Desk for clearance.`,
+        timestamp: 'Just now',
+        read: false,
+      });
 
-  writeDb(db);
-  res.json({ success: true, blockedStudent: blockedRecord });
-});
+      appendAuditLog(db, {
+        actor: req.user.sub,
+        role: req.user.role,
+        action: 'SWO_OUTING_LOCKED',
+        targetType: 'student',
+        targetId: cleanUsn,
+        outcome: 'SUCCESS',
+        ip: getClientIp(req),
+        details: record.reason,
+      });
 
-app.put('/api/admin/swo/permit-outing/:usn', (req, res) => {
-  const db = readDb();
-  const cleanUsn = req.params.usn.trim().toUpperCase();
+      return record;
+    });
 
-  if (db.blockedStudents) {
-    db.blockedStudents = db.blockedStudents.filter((b) => b.usn.toUpperCase() !== cleanUsn);
-  }
+    res.json({ success: true, blockedStudent: blockedRecord });
+  })
+);
 
-  if (db.profile && db.profile.usn.toUpperCase() === cleanUsn) {
-    db.profile.isOutingBlocked = false;
-    db.profile.outingBlockReason = null;
-  }
+app.put(
+  '/api/admin/swo/permit-outing/:usn',
+  requireAuth,
+  requireRole('SWO', 'AO'),
+  asyncHandler(async (req, res) => {
+    const cleanUsn = clampString(req.params.usn, 20).toUpperCase();
+    if (!isValidUsn(cleanUsn)) return res.status(400).json({ error: 'Valid student USN is required.' });
 
-  if (!db.notifications) db.notifications = [];
-  db.notifications.unshift({
-    id: `NOTIF-${Date.now()}`,
-    usn: cleanUsn,
-    title: 'Outpass Privileges Restored by SWO',
-    message: 'Your disciplinary suspension has been cleared by the Student Welfare Officer. You may now generate outings.',
-    timestamp: 'Just now',
-    read: false,
-  });
+    await executeMutation((db) => {
+      if (Array.isArray(db.blockedStudents)) {
+        db.blockedStudents = db.blockedStudents.filter((b) => String(b.usn).toUpperCase() !== cleanUsn);
+      }
 
-  writeDb(db);
-  res.json({ success: true, message: `Outpass unlocked for ${cleanUsn}` });
-});
+      const ownerProfile = getOrCreateStudentProfile(db, cleanUsn);
+      if (ownerProfile) {
+        ownerProfile.isOutingBlocked = false;
+        ownerProfile.outingBlockReason = null;
+      }
+      if (db.profile && String(db.profile.usn).toUpperCase() === cleanUsn) {
+        db.profile.isOutingBlocked = false;
+        db.profile.outingBlockReason = null;
+      }
 
-// 12. HOD Academics & Attendance Management
-app.get('/api/academics', (req, res) => {
+      db.notifications.unshift({
+        id: generateRecordId('NOTIF'),
+        usn: cleanUsn,
+        title: 'Outpass Privileges Restored by SWO',
+        message: 'Your disciplinary suspension has been cleared by the Student Welfare Officer. You may now generate outings.',
+        timestamp: 'Just now',
+        read: false,
+      });
+
+      appendAuditLog(db, {
+        actor: req.user.sub,
+        role: req.user.role,
+        action: 'SWO_OUTING_UNLOCKED',
+        targetType: 'student',
+        targetId: cleanUsn,
+        outcome: 'SUCCESS',
+        ip: getClientIp(req),
+      });
+    });
+
+    res.json({ success: true, message: `Outpass unlocked for ${cleanUsn}` });
+  })
+);
+
+// =========================================================
+// 13. HOD ACADEMICS & ATTENDANCE (Authenticated Read | HOD/AO Write)
+// =========================================================
+app.get('/api/academics', requireAuth, (req, res) => {
   const db = readDb();
   res.json(db.academics || []);
 });
 
-app.put('/api/academics/update', (req, res) => {
-  const db = readDb();
-  const { semester, subjectCode, attendancePercentage, classesAttended, totalClasses, ia1, ia2, ia3 } = req.body;
-
-  if (!db.academics) db.academics = [];
-  const semRecord = db.academics.find((s) => s.semester === Number(semester));
-
-  if (semRecord) {
-    const sub = semRecord.subjects.find((s) => s.code === subjectCode);
-    if (sub) {
-      if (attendancePercentage !== undefined) sub.attendancePercentage = Number(attendancePercentage);
-      if (classesAttended !== undefined) sub.classesAttended = Number(classesAttended);
-      if (totalClasses !== undefined) sub.totalClasses = Number(totalClasses);
-      if (ia1 !== undefined) sub.ia1 = Number(ia1);
-      if (ia2 !== undefined) sub.ia2 = Number(ia2);
-      if (ia3 !== undefined) sub.ia3 = Number(ia3);
-
-      const totalPct = semRecord.subjects.reduce((sum, s) => sum + s.attendancePercentage, 0);
-      semRecord.overallAttendance = Number((totalPct / semRecord.subjects.length).toFixed(1));
+app.put(
+  '/api/academics/update',
+  requireAuth,
+  requireRole('HOD', 'AO'),
+  asyncHandler(async (req, res) => {
+    const semester = Number(req.body?.semester);
+    const subjectCode = clampString(req.body?.subjectCode, 30);
+    if (!Number.isInteger(semester) || semester < 1 || semester > 8 || !subjectCode) {
+      return res.status(400).json({ error: 'Valid semester (1-8) and subjectCode are required.' });
     }
-  }
 
-  writeDb(db);
-  res.json({ success: true, academics: db.academics });
-});
+    const result = await executeMutation((db) => {
+      const semRecord = (db.academics || []).find((s) => s.semester === semester);
+      if (!semRecord) return { status: 404, body: { error: `Semester ${semester} not found.` } };
+      const sub = (semRecord.subjects || []).find((s) => s.code === subjectCode);
+      if (!sub) return { status: 404, body: { error: `Subject ${subjectCode} not found.` } };
 
-// 13. Warden Health Room Sick Bay Logging
-app.get('/api/health-logs', (req, res) => {
+      const maxIa = Number(sub.maxIa) || 30;
+      const validateRange = (val, min, max) => Number.isFinite(val) && val >= min && val <= max;
+
+      if (req.body.totalClasses !== undefined) {
+        const v = Number(req.body.totalClasses);
+        if (!validateRange(v, 0, 500)) return { status: 400, body: { error: 'totalClasses must be 0..500.' } };
+        sub.totalClasses = Math.round(v);
+      }
+      if (req.body.classesAttended !== undefined) {
+        const v = Number(req.body.classesAttended);
+        if (!validateRange(v, 0, sub.totalClasses)) {
+          return { status: 400, body: { error: 'classesAttended must be between 0 and totalClasses.' } };
+        }
+        sub.classesAttended = Math.round(v);
+      }
+      if (req.body.attendancePercentage !== undefined) {
+        const v = Number(req.body.attendancePercentage);
+        if (!validateRange(v, 0, 100)) return { status: 400, body: { error: 'attendancePercentage must be 0..100.' } };
+        sub.attendancePercentage = Number(v.toFixed(1));
+      } else if (sub.totalClasses > 0) {
+        sub.attendancePercentage = Number(((sub.classesAttended / sub.totalClasses) * 100).toFixed(1));
+      }
+
+      for (const iaKey of ['ia1', 'ia2', 'ia3']) {
+        if (req.body[iaKey] !== undefined) {
+          const v = Number(req.body[iaKey]);
+          if (!validateRange(v, 0, maxIa)) {
+            return { status: 400, body: { error: `${iaKey} must be between 0 and ${maxIa}.` } };
+          }
+          sub[iaKey] = v;
+        }
+      }
+
+      const totalPct = semRecord.subjects.reduce((sum, s) => sum + (Number(s.attendancePercentage) || 0), 0);
+      semRecord.overallAttendance = Number((totalPct / semRecord.subjects.length).toFixed(1));
+
+      appendAuditLog(db, {
+        actor: req.user.sub,
+        role: req.user.role,
+        action: 'ACADEMICS_UPDATED',
+        targetType: 'subject',
+        targetId: `${semester}:${subjectCode}`,
+        outcome: 'SUCCESS',
+        ip: getClientIp(req),
+      });
+
+      return { status: 200, body: { success: true, academics: db.academics } };
+    });
+
+    res.status(result.status).json(result.body);
+  })
+);
+
+// =========================================================
+// 14. WARDEN HEALTH ROOM (No Fabricated Doctor or Medicines!)
+// =========================================================
+app.get('/api/health-logs', requireAuth, requireRole('Warden', 'AO', 'SWO'), (req, res) => {
   const db = readDb();
   res.json(db.healthLogs || []);
 });
 
-app.post('/api/health-logs', (req, res) => {
-  const db = readDb();
-  if (!db.healthLogs) db.healthLogs = [];
+app.post(
+  '/api/health-logs',
+  requireAuth,
+  requireRole('Warden', 'AO'),
+  asyncHandler(async (req, res) => {
+    const usn = clampString(req.body?.usn, 20).toUpperCase();
+    if (!isValidUsn(usn)) return res.status(400).json({ error: 'Valid student USN is required.' });
+    const symptoms = clampString(req.body?.symptomsOrDiagnosis, 500);
+    if (!symptoms) return res.status(400).json({ error: 'Symptoms or diagnosis is required.' });
 
-  const newLog = {
-    id: `HLOG-${Date.now().toString().slice(-4)}`,
-    usn: req.body.usn,
-    studentName: req.body.studentName || 'Hosteller',
-    roomNumber: req.body.roomNumber || 'B-304',
-    hostelBlock: req.body.hostelBlock || 'Cauvery Block',
-    date: req.body.date || new Date().toISOString().split('T')[0],
-    status: req.body.status || 'Resting in Health Room',
-    location: req.body.location || 'Hostel Health Room / Sick Bay',
-    hospitalName: req.body.hospitalName,
-    symptomsOrDiagnosis: req.body.symptomsOrDiagnosis,
-    doctorName: req.body.doctorName || 'Dr. Preethi Rao (Hostel Physician)',
-    prescribedMedicines: req.body.prescribedMedicines || 'Paracetamol, ORS',
-    guardianIntimated: !!req.body.guardianIntimated,
-    checkInTime: new Date().toISOString().replace('T', ' ').substring(0, 16),
-    recordedByWarden: req.body.recordedByWarden || 'Hostel Warden',
-    remarks: req.body.remarks || 'Resting in health room.',
-  };
+    const newLog = await executeMutation((db) => {
+      if (!Array.isArray(db.healthLogs)) db.healthLogs = [];
+      const profile = getOrCreateStudentProfile(db, usn) || {};
+      const entry = {
+        id: generateRecordId('HLOG'),
+        usn,
+        studentName: profile.name || clampString(req.body?.studentName, 100, usn),
+        roomNumber: profile.roomNumber || clampString(req.body?.roomNumber, 20, ''),
+        hostelBlock: profile.hostelBlock || clampString(req.body?.hostelBlock, 80, ''),
+        date: isValidDateString(req.body?.date) ? req.body.date : new Date().toISOString().split('T')[0],
+        status: ['Resting in Health Room', 'Referred to Hospital', 'Discharged / Recovered'].includes(req.body?.status)
+          ? req.body.status
+          : 'Resting in Health Room',
+        location: clampString(req.body?.location, 100, 'Hostel Health Room / Sick Bay'),
+        hospitalName: clampString(req.body?.hospitalName, 120) || undefined,
+        symptomsOrDiagnosis: symptoms,
+        // Leave doctorName and prescribedMedicines blank unless explicitly recorded — never fabricate treatment!
+        doctorName: clampString(req.body?.doctorName, 100),
+        prescribedMedicines: clampString(req.body?.prescribedMedicines, 300),
+        guardianIntimated: Boolean(req.body?.guardianIntimated),
+        checkInTime: new Date().toISOString().replace('T', ' ').substring(0, 16),
+        recordedByWarden: req.user.name,
+        remarks: clampString(req.body?.remarks, 500),
+      };
+      db.healthLogs.unshift(entry);
+      appendAuditLog(db, {
+        actor: req.user.sub,
+        role: req.user.role,
+        action: 'HEALTH_LOG_CREATED',
+        targetType: 'healthLog',
+        targetId: entry.id,
+        outcome: 'SUCCESS',
+        ip: getClientIp(req),
+        details: `USN: ${usn}`,
+      });
+      return entry;
+    });
 
-  db.healthLogs.unshift(newLog);
-  writeDb(db);
-  res.status(201).json(newLog);
-});
+    res.status(201).json(newLog);
+  })
+);
 
-app.put('/api/health-logs/:id/discharge', (req, res) => {
-  const db = readDb();
-  if (!db.healthLogs) return res.status(404).json({ error: 'No health logs found' });
+app.put(
+  '/api/health-logs/:id/discharge',
+  requireAuth,
+  requireRole('Warden', 'AO'),
+  asyncHandler(async (req, res) => {
+    const result = await executeMutation((db) => {
+      const log = (db.healthLogs || []).find((h) => h.id === req.params.id);
+      if (!log) return { status: 404, body: { error: 'Health log not found.' } };
+      if (log.status === 'Discharged / Recovered') {
+        return { status: 409, body: { error: 'Student is already discharged.' } };
+      }
 
-  const log = db.healthLogs.find((h) => h.id === req.params.id);
-  if (!log) return res.status(404).json({ error: 'Log not found' });
+      log.status = 'Discharged / Recovered';
+      log.checkOutTime = clampString(
+        req.body?.checkOutTime,
+        40,
+        new Date().toISOString().replace('T', ' ').substring(0, 16)
+      );
+      const dischargeNote = clampString(req.body?.remarks, 300);
+      if (dischargeNote) {
+        log.remarks = log.remarks ? `${log.remarks} • Discharge Note: ${dischargeNote}` : dischargeNote;
+      }
 
-  log.status = 'Discharged / Recovered';
-  log.checkOutTime = req.body.checkOutTime || new Date().toISOString().replace('T', ' ').substring(0, 16);
-  if (req.body.remarks) log.remarks = `${log.remarks || ''} • Discharge Note: ${req.body.remarks}`;
+      appendAuditLog(db, {
+        actor: req.user.sub,
+        role: req.user.role,
+        action: 'HEALTH_LOG_DISCHARGED',
+        targetType: 'healthLog',
+        targetId: log.id,
+        outcome: 'SUCCESS',
+        ip: getClientIp(req),
+      });
 
-  writeDb(db);
-  res.json({ success: true, log });
-});
+      return { status: 200, body: { success: true, log } };
+    });
 
-// 14. Registered Students Directory
-app.get('/api/admin/students', (req, res) => {
+    res.status(result.status).json(result.body);
+  })
+);
+
+// =========================================================
+// 15. REGISTERED STUDENTS DIRECTORY (Strictly Authenticated Admin)
+// =========================================================
+app.get('/api/admin/students', anyAdmin, (req, res) => {
   const db = readDb();
   res.json(db.students || []);
 });
 
-// 15. Vehicle Bookings
-app.get('/api/vehicle-bookings', (req, res) => {
+// =========================================================
+// 16. VEHICLE BOOKINGS (Authenticated & Scoped)
+// =========================================================
+app.get('/api/vehicle-bookings', requireAuth, (req, res) => {
   const db = readDb();
+  if (req.user.role === 'Student') {
+    return res.json(
+      (db.vehicleBookings || []).filter((b) => String(b.usn || '').toUpperCase() === req.user.usn)
+    );
+  }
   res.json(db.vehicleBookings || []);
 });
 
-app.post('/api/vehicle-bookings', (req, res) => {
-  const db = readDb();
-  if (!db.vehicleBookings) db.vehicleBookings = [];
+app.post(
+  '/api/vehicle-bookings',
+  requireAuth,
+  requireRole('Student'),
+  asyncHandler(async (req, res) => {
+    const ALLOWED_DESTS = ['Vidyagiri', 'Health Center', 'Mijar (Hostel)'];
+    const ALLOWED_VEHICLES = ['Eeco', 'TT', 'Mini Bus', 'Bus'];
+    const destination = ALLOWED_DESTS.includes(req.body?.destination) ? req.body.destination : 'Health Center';
+    const vehicleType = ALLOWED_VEHICLES.includes(req.body?.vehicleType) ? req.body.vehicleType : 'Eeco';
+    const departureTime = clampString(req.body?.departureTime, 20, '09:30 AM');
+    const departureDate = isValidDateString(req.body?.departureDate)
+      ? req.body.departureDate
+      : new Date().toISOString().split('T')[0];
 
-  const token = `VB-${req.body.destination === 'Vidyagiri' ? 'VID' : 'HLT'}-${Math.floor(1000 + Math.random() * 9000)}`;
-  const newBooking = {
-    id: `VB-ID-${Date.now()}`,
-    bookingToken: token,
-    usn: req.body.usn || db.profile?.usn || '1RV22CS089',
-    studentName: req.body.studentName || db.profile?.name || 'Aditya Sharma',
-    roomNumber: req.body.roomNumber || 'B-304',
-    contactNumber: req.body.contactNumber || '+91 98765 43210',
-    destination: req.body.destination || 'Health Center',
-    vehicleType: req.body.vehicleType || 'Eeco',
-    departureTime: req.body.departureTime || '09:15 AM',
-    departureDate: req.body.departureDate || new Date().toISOString().split('T')[0],
-    pickupPoint: req.body.pickupPoint || 'Hostel Care Porch',
-    driverName: req.body.driverName || 'Campus Transport Pilot',
-    driverContact: req.body.driverContact || '+91 98450 12345',
-    vehiclePlate: req.body.vehiclePlate || 'KA-19-E-5511',
-    seatNumber: db.vehicleBookings.length + 1,
-    reason: req.body.reason || 'Medical / Exam Transit',
-    status: 'Confirmed',
-    bookedAt: 'Just now',
-    isHealthCareEmergency: !!req.body.isHealthCareEmergency,
-  };
+    const result = await executeMutation((db) => {
+      if (!Array.isArray(db.vehicleBookings)) db.vehicleBookings = [];
+      const usn = req.user.usn;
+      const profile = getOrCreateStudentProfile(db, usn) || {};
 
-  db.vehicleBookings.unshift(newBooking);
-  writeDb(db);
-  res.status(201).json(newBooking);
+      const duplicate = db.vehicleBookings.find(
+        (b) =>
+          String(b.usn).toUpperCase() === usn &&
+          b.departureDate === departureDate &&
+          b.departureTime === departureTime &&
+          b.status === 'Confirmed'
+      );
+      if (duplicate) {
+        return {
+          status: 409,
+          body: { error: `Duplicate booking blocked. Active pass exists: ${duplicate.bookingToken}` },
+        };
+      }
+
+      const prefix = destination === 'Vidyagiri' ? 'VID' : destination === 'Mijar (Hostel)' ? 'MJR' : 'HLT';
+      const token = generateSecureToken(`VB-${prefix}`, 6);
+      const sameSlotCount = db.vehicleBookings.filter(
+        (b) =>
+          b.destination === destination &&
+          b.departureDate === departureDate &&
+          b.departureTime === departureTime &&
+          b.status === 'Confirmed'
+      ).length;
+
+      const newBooking = {
+        id: generateRecordId('VB'),
+        bookingToken: token,
+        usn,
+        studentName: profile.name || req.user.name,
+        roomNumber: profile.roomNumber || '',
+        contactNumber: isValidPhone(req.body?.contactNumber)
+          ? req.body.contactNumber
+          : profile.contactNumber || '',
+        destination,
+        vehicleType,
+        departureTime,
+        departureDate,
+        pickupPoint: clampString(req.body?.pickupPoint, 100, 'Hostel Care Porch'),
+        driverName: clampString(req.body?.driverName, 80),
+        driverContact: clampString(req.body?.driverContact, 30),
+        vehiclePlate: clampString(req.body?.vehiclePlate, 24),
+        seatNumber: sameSlotCount + 1,
+        reason: clampString(req.body?.reason, 300, 'Medical / Exam Transit'),
+        status: 'Confirmed',
+        bookedAt: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
+        isHealthCareEmergency: Boolean(req.body?.isHealthCareEmergency),
+      };
+
+      db.vehicleBookings.unshift(newBooking);
+      return { status: 201, body: newBooking };
+    });
+
+    res.status(result.status).json(result.body);
+  })
+);
+
+// 404 Handler for unknown API routes
+app.use('/api/*', (req, res) => {
+  res.status(404).json({ error: 'API endpoint not found.' });
+});
+
+// Global Error Handler (never leaks stack traces to clients)
+app.use((err, req, res, next) => {
+  if (err && err.message === 'CORS origin not allowed') {
+    return res.status(403).json({ error: 'Origin not permitted by CORS policy.' });
+  }
+  if (err && err.type === 'entity.parse.failed') {
+    return res.status(400).json({ error: 'Malformed JSON request body.' });
+  }
+  if (err && err.type === 'entity.too.large') {
+    return res.status(413).json({ error: 'Request payload exceeds allowed limit.' });
+  }
+  console.error('[SERVER ERROR]', err?.message || err);
+  res.status(500).json({ error: 'Internal server error.' });
 });
 
 if (require.main === module) {
   app.listen(PORT, '0.0.0.0', () => {
+    const integrity = getIntegrityStatus();
     console.log(`===============================================`);
-    console.log(`🚀 AIETNEST Backend API Server running on port ${PORT}`);
+    console.log(`🛡️  AIETNEST Hardened API Server v2.1 on port ${PORT}`);
     console.log(`🔗 REST API URL: http://localhost:${PORT}/api`);
+    console.log(`✅ DB Integrity: ${integrity.healthy ? 'VERIFIED (SHA-256 v' + integrity.schemaVersion + ')' : 'RECOVERY NEEDED'} | Backups: ${integrity.backupCount}`);
     console.log(`===============================================`);
   });
 }
 
-module.exports = { app };
+module.exports = { app, HOLIDAYS, findGovtHoliday, calculateLeaveDaysFromDates };
