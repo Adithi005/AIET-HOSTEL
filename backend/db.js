@@ -703,8 +703,8 @@ function getIntegrityStatus() {
 // Initialize JSON fallback only when PostgreSQL is not configured
 if (!USE_POSTGRES) {
   console.warn(
-    '[DB NOTICE] DATABASE_URL not configured — running in checksum-protected JSON fallback mode (server/data/db.json). ' +
-    'Set DATABASE_URL in server/.env to enable PostgreSQL.'
+    '[DB NOTICE] DATABASE_URL not configured — running in checksum-protected JSON fallback mode (backend/data/db.json). ' +
+    'Set DATABASE_URL in backend/.env to enable PostgreSQL.'
   );
   readDb();
 }

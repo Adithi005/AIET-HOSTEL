@@ -2,12 +2,18 @@
 
 # dependencies
 node_modules/
+frontend/node_modules/
+backend/node_modules/
 
 # Expo
 .expo/
+frontend/.expo/
 dist/
+frontend/dist/
 web-build/
+frontend/web-build/
 expo-env.d.ts
+frontend/expo-env.d.ts
 
 # Native
 .kotlin/
@@ -32,17 +38,18 @@ yarn-error.*
 
 # local env files
 .env*.local
-server/.env
-server/.env.*
-!server/.env.example
+frontend/.env*.local
+backend/.env
+backend/.env.*
+!backend/.env.example
 
 # backend secrets, backups, temp & quarantined files
-server/data/db.json
-server/data/.auth_secret
-server/data/*.json
-server/data/backups/
-server/data/*.tmp.*
-server/data/*.corrupt.*
+backend/data/db.json
+backend/data/.auth_secret
+backend/data/*.json
+backend/data/backups/
+backend/data/*.tmp.*
+backend/data/*.corrupt.*
 
 # typescript
 *.tsbuildinfo
@@ -50,7 +57,8 @@ server/data/*.corrupt.*
 # generated native folders
 /ios
 /android
+/frontend/ios
+/frontend/android
 
 # IDE files
 .idea/
-

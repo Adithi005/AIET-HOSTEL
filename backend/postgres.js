@@ -26,7 +26,7 @@ function loadServerEnv() {
       }
     }
   } catch (err) {
-    console.warn('[PG] Could not read server/.env:', err.message);
+    console.warn('[PG] Could not read backend/.env:', err.message);
   }
 }
 

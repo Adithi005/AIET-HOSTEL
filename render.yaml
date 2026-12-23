@@ -2,7 +2,7 @@ services:
   - type: web
     name: aietnest-api
     runtime: docker
-    rootDir: server
+    rootDir: backend
     dockerfilePath: ./Dockerfile
     plan: starter
     healthCheckPath: /api/health

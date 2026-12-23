@@ -4,12 +4,12 @@ This guide covers the remaining external steps required after the code-level pro
 
 ---
 
-## 1. Provision PostgreSQL & Deploy the API (`server/`)
+## 1. Provision PostgreSQL & Deploy the API (`backend/`)
 
 ### Option A: Render Blueprint (uses [`render.yaml`](../render.yaml))
 1. Push this repository to GitHub.
 2. In Render Dashboard → **New** → **Blueprint**, select your repo.
-3. Render provisions `aietnest-db` (PostgreSQL) and `aietnest-api` (Docker using `server/Dockerfile`).
+3. Render provisions `aietnest-db` (PostgreSQL) and `aietnest-api` (Docker using `backend/Dockerfile`).
 4. Fill in every required secret (`sync: false`):
    - `AUTH_SECRET` — generate with `node -e "console.log(require('crypto').randomBytes(48).toString('hex'))"`
    - `ALLOWED_ORIGINS` — comma-separated HTTPS web origins (leave blank if mobile-only)
@@ -26,22 +26,23 @@ This guide covers the remaining external steps required after the code-level pro
    Confirm `"status":"online"` and `"engine":"postgresql"`.
 
 ### Migrating Existing Local JSON Data (Optional)
-If migrating `server/data/db.json` into PostgreSQL:
+If migrating `backend/data/db.json` into PostgreSQL:
 ```bash
-cd server
+cd backend
 set DATABASE_URL=postgres://...
 node migrate-json-to-pg.js
 ```
 
 ---
 
-## 2. Configure Production API URL in `eas.json`
-Replace `https://YOUR_API_DOMAIN/api` in [`eas.json`](../eas.json) under both `preview.env.EXPO_PUBLIC_API_URL` and `production.env.EXPO_PUBLIC_API_URL` with your deployed HTTPS backend URL.
+## 2. Configure Production API URL in `frontend/eas.json`
+Replace `https://YOUR_API_DOMAIN/api` in [`frontend/eas.json`](../frontend/eas.json) under both `preview.env.EXPO_PUBLIC_API_URL` and `production.env.EXPO_PUBLIC_API_URL` with your deployed HTTPS backend URL.
 
 ---
 
 ## 3. Build Android APK (Testing) & AAB (Play Store) with EAS
 ```bash
+cd frontend
 npm install -g eas-cli
 eas login
 eas build:configure
@@ -72,8 +73,27 @@ eas build --platform android --profile production
 
 ---
 
-## 5. Pre-Launch Security Checklist
-- [ ] Real HTTPS API URL set in `eas.json` (`EXPO_PUBLIC_API_URL`)
+## 5. iOS Build & App Store Checklist (Optional)
+1. **Apple Developer Account:** Enroll at developer.apple.com (\$99/year).
+2. **Permissions Already Configured:** [`frontend/app.json`](../frontend/app.json) includes `ios.bundleIdentifier: "edu.aiet.aietnest"`, `ios.buildNumber: "1"`, and the `expo-image-picker` plugin (`photosPermission`, `cameraPermission`, `microphonePermission: false`).
+3. **Cloud Build from Windows (no Mac needed):**
+   ```bash
+   eas build --platform ios --profile production
+   ```
+4. **Submit to TestFlight / App Store Connect:**
+   ```bash
+   eas submit --platform ios --profile production
+   ```
+5. **App Review Notes:**
+   - Provide the same test student credentials (and optional Guard/Admin credentials) in App Store Connect.
+   - Link the same live HTTPS Privacy Policy URL.
+   - In-app account deletion is already available under **Profile → Account & Security → Delete Account Permanently**.
+   - Note: On iOS, `expo-screen-capture` alerts users on screenshots (`addScreenshotListener`) rather than fully blocking OS screenshot capture.
+
+---
+
+## 6. Pre-Launch Security Checklist
+- [ ] Real HTTPS API URL set in `frontend/eas.json` (`EXPO_PUBLIC_API_URL`)
 - [ ] Strong unique `AUTH_SECRET` (≥ 32 chars) and unique staff passwords set in hosting env vars
 - [ ] `NODE_ENV=production` set on backend server
 - [ ] Live PostgreSQL backups enabled in database provider dashboard
