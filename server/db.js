@@ -1,6 +1,9 @@
 const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
+const pg = require('./postgres');
+
+const USE_POSTGRES = pg.isPostgresConfigured();
 
 const DATA_DIR = path.join(__dirname, 'data');
 const DB_FILE = path.join(DATA_DIR, 'db.json');
@@ -696,10 +699,77 @@ function getIntegrityStatus() {
   };
 }
 
-// Initialize & verify immediately on module load
-readDb();
+// Initialize JSON fallback only when PostgreSQL is not configured
+if (!USE_POSTGRES) {
+  console.warn(
+    '[DB NOTICE] DATABASE_URL not configured — running in checksum-protected JSON fallback mode (server/data/db.json). ' +
+    'Set DATABASE_URL in server/.env to enable PostgreSQL.'
+  );
+  readDb();
+}
+
+let pgInitialized = false;
+
+async function initDb() {
+  if (USE_POSTGRES) {
+    if (!pgInitialized) {
+      await pg.initPostgres(deepClone(initialData));
+      pgInitialized = true;
+    }
+    return { engine: 'postgresql' };
+  }
+  readDb();
+  return { engine: 'json-fallback' };
+}
+
+async function readDbAsync() {
+  if (USE_POSTGRES) {
+    if (!pgInitialized) await initDb();
+    return pg.readSnapshot();
+  }
+  return readDb();
+}
+
+async function mutateDb(fn) {
+  if (USE_POSTGRES) {
+    if (!pgInitialized) await initDb();
+    return pg.withTransaction(async (client) => {
+      const db = await pg.readSnapshot(client);
+      const result = await fn(db);
+      if (result && typeof result.status === 'number' && result.status >= 400 && !result.forceWrite) {
+        return result;
+      }
+      await pg.writeSnapshot(client, db);
+      return result;
+    });
+  }
+  return withDbLock(async () => {
+    const db = readDb();
+    const result = await fn(db);
+    if (result && typeof result.status === 'number' && result.status >= 400 && !result.forceWrite) {
+      return result;
+    }
+    writeDb(db);
+    return result;
+  });
+}
+
+async function getIntegrityStatusAsync() {
+  if (USE_POSTGRES) {
+    return pg.getPgHealth();
+  }
+  return {
+    ...getIntegrityStatus(),
+    engine: 'json-fallback',
+  };
+}
 
 module.exports = {
+  USE_POSTGRES,
+  initDb,
+  readDbAsync,
+  mutateDb,
+  getIntegrityStatusAsync,
   readDb,
   writeDb,
   withDbLock,
@@ -709,4 +779,5 @@ module.exports = {
   SCHEMA_VERSION,
   DB_FILE,
   BACKUP_DIR,
+  closeDb: pg.closePool,
 };

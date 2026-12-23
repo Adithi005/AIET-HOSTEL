@@ -1,7 +1,15 @@
 const express = require('express');
 const cors = require('cors');
 const crypto = require('crypto');
-const { readDb, writeDb, withDbLock, appendAuditLog, getIntegrityStatus } = require('./db');
+const {
+  USE_POSTGRES,
+  initDb,
+  readDbAsync,
+  mutateDb,
+  getIntegrityStatusAsync,
+  appendAuditLog,
+  closeDb,
+} = require('./db');
 const {
   ADMIN_USERS,
   STUDENT_USERS,
@@ -188,46 +196,46 @@ app.use((req, res, next) => {
   next();
 });
 
-// Helper to run atomic read-modify-write safely with audit logging
+// Helper to run atomic read-modify-write safely (PostgreSQL ACID tx or serialized JSON fallback)
 function executeMutation(fn) {
-  return withDbLock(async () => {
-    const db = readDb();
-    const result = await fn(db);
-    // Avoid disk writes and backup churn when a guard rejects the request (403/404/409/400)
-    if (result && typeof result.status === 'number' && result.status >= 400 && !result.forceWrite) {
-      return result;
-    }
-    writeDb(db);
-    return result;
-  });
+  return mutateDb(fn);
 }
 
 // =========================================================
 // 1. HEALTH & INTEGRITY STATUS
 // =========================================================
-app.get('/api/health', (req, res) => {
-  const integrity = getIntegrityStatus();
-  res.json({
-    status: integrity.healthy ? 'online' : 'degraded',
-    timestamp: new Date().toISOString(),
-    service: 'AIETNEST Hostel Management Backend API',
-    version: '2.1.0-secure',
-    security: {
-      authRequiredForAdmin: true,
-      authRequiredForStudent: true,
-      gateStaffRequired: true,
-      checksumProtectedDb: true,
-      atomicWrites: true,
-      uuidRecordIds: true,
-    },
-    integrity: {
-      healthy: integrity.healthy,
-      schemaVersion: integrity.schemaVersion,
-      backupCount: integrity.backupCount,
-      lastCheckedAt: integrity.lastCheckedAt,
-    },
-  });
-});
+app.get(
+  '/api/health',
+  asyncHandler(async (req, res) => {
+    const integrity = await getIntegrityStatusAsync();
+    res.json({
+      status: integrity.healthy ? 'online' : 'degraded',
+      timestamp: new Date().toISOString(),
+      service: 'AIETNEST Hostel Management Backend API',
+      version: '2.2.0-postgres',
+      database: {
+        engine: integrity.engine,
+        healthy: integrity.healthy,
+        ...(integrity.latencyMs !== undefined ? { latencyMs: integrity.latencyMs } : {}),
+      },
+      security: {
+        authRequiredForAdmin: true,
+        authRequiredForStudent: true,
+        gateStaffRequired: true,
+        checksumProtectedDb: true,
+        atomicWrites: true,
+        uuidRecordIds: true,
+      },
+      integrity: {
+        healthy: integrity.healthy,
+        engine: integrity.engine,
+        schemaVersion: integrity.schemaVersion || 1,
+        backupCount: integrity.backupCount || 0,
+        lastCheckedAt: integrity.lastCheckedAt,
+      },
+    });
+  })
+);
 
 // =========================================================
 // 2. AUTHENTICATION (Admin + Student, scrypt + HMAC-SHA256)
@@ -472,21 +480,21 @@ app.post(
 );
 
 // Admin Audit Log & Integrity Endpoints (Strictly AO only)
-app.get('/api/admin/audit-logs', requireAuth, requireRole('AO'), (req, res) => {
-  const db = readDb();
+app.get('/api/admin/audit-logs', requireAuth, requireRole('AO'), asyncHandler(async (req, res) => {
+  const db = await readDbAsync();
   const limit = Math.min(Math.max(parseInt(req.query.limit, 10) || 100, 1), 500);
   res.json((db.auditLogs || []).slice(0, limit));
-});
+}));
 
-app.get('/api/admin/integrity', requireAuth, requireRole('AO'), (req, res) => {
-  res.json(getIntegrityStatus());
-});
+app.get('/api/admin/integrity', requireAuth, requireRole('AO'), asyncHandler(async (req, res) => {
+  res.json(await getIntegrityStatusAsync());
+}));
 
 // =========================================================
 // 3. USER PROFILE (Authenticated & Scoped to Token USN)
 // =========================================================
-app.get('/api/profile', requireAuth, (req, res) => {
-  const db = readDb();
+app.get('/api/profile', requireAuth, asyncHandler(async (req, res) => {
+  const db = await readDbAsync();
   const targetUsn = resolveScopedUsn(req, req.query.usn);
   if (!targetUsn) {
     return res.status(400).json({ error: 'Provide a valid ?usn= parameter.' });
@@ -496,7 +504,7 @@ app.get('/api/profile', requireAuth, (req, res) => {
     return res.status(404).json({ error: 'Student profile not found.' });
   }
   res.json(profile);
-});
+}));
 
 app.put(
   '/api/profile',
@@ -563,8 +571,8 @@ app.put(
 // =========================================================
 // 4. OUTINGS (Token-Scoped + Server Holidays + Gate Staff Auth)
 // =========================================================
-app.get('/api/outings', requireAuth, (req, res) => {
-  const db = readDb();
+app.get('/api/outings', requireAuth, asyncHandler(async (req, res) => {
+  const db = await readDbAsync();
   const targetUsn = resolveScopedUsn(req, req.query.usn);
   if (req.user.role === 'Student') {
     return res.json((db.outings || []).filter((o) => String(o.usn).toUpperCase() === targetUsn));
@@ -573,10 +581,10 @@ app.get('/api/outings', requireAuth, (req, res) => {
     ? (db.outings || []).filter((o) => String(o.usn).toUpperCase() === targetUsn)
     : db.outings || [];
   res.json(filtered);
-});
+}));
 
-app.get('/api/outings/active', requireAuth, (req, res) => {
-  const db = readDb();
+app.get('/api/outings/active', requireAuth, asyncHandler(async (req, res) => {
+  const db = await readDbAsync();
   const targetUsn = resolveScopedUsn(req, req.query.usn);
   if (!targetUsn) {
     return res.status(400).json({ error: 'Provide a valid ?usn= parameter.' });
@@ -588,7 +596,7 @@ app.get('/api/outings/active', requireAuth, (req, res) => {
         (o.status === 'Outpass Generated' || o.status === 'Exited Gate')
     ) || null;
   res.json(active);
-});
+}));
 
 app.post(
   '/api/outings',
@@ -819,8 +827,8 @@ app.put(
 // =========================================================
 // 5. LEAVES & HOMEPASSES (Server Holiday Check & Date Math!)
 // =========================================================
-app.get('/api/leaves', requireAuth, (req, res) => {
-  const db = readDb();
+app.get('/api/leaves', requireAuth, asyncHandler(async (req, res) => {
+  const db = await readDbAsync();
   const targetUsn = resolveScopedUsn(req, req.query.usn);
   if (req.user.role === 'Student') {
     return res.json((db.leaves || []).filter((l) => String(l.usn).toUpperCase() === targetUsn));
@@ -829,7 +837,7 @@ app.get('/api/leaves', requireAuth, (req, res) => {
     ? (db.leaves || []).filter((l) => String(l.usn).toUpperCase() === targetUsn)
     : db.leaves || [];
   res.json(filtered);
-});
+}));
 
 app.post(
   '/api/leaves',
@@ -1016,8 +1024,8 @@ app.put(
 // =========================================================
 // 6. NOTIFICATIONS (Authenticated & Scoped)
 // =========================================================
-app.get('/api/notifications', requireAuth, (req, res) => {
-  const db = readDb();
+app.get('/api/notifications', requireAuth, asyncHandler(async (req, res) => {
+  const db = await readDbAsync();
   const targetUsn = resolveScopedUsn(req, req.query.usn);
   if (req.user.role === 'Student') {
     return res.json(
@@ -1029,7 +1037,7 @@ app.get('/api/notifications', requireAuth, (req, res) => {
       ? (db.notifications || []).filter((n) => String(n.usn || '').toUpperCase() === targetUsn)
       : db.notifications || []
   );
-});
+}));
 
 app.put(
   '/api/notifications/mark-read',
@@ -1051,15 +1059,15 @@ app.put(
 // =========================================================
 // 7. GRIEVANCES (Authenticated & Scoped)
 // =========================================================
-app.get('/api/grievances', requireAuth, (req, res) => {
-  const db = readDb();
+app.get('/api/grievances', requireAuth, asyncHandler(async (req, res) => {
+  const db = await readDbAsync();
   if (req.user.role === 'Student') {
     return res.json(
       (db.grievances || []).filter((g) => String(g.usn || '').toUpperCase() === req.user.usn)
     );
   }
   res.json(db.grievances || []);
-});
+}));
 
 app.post(
   '/api/grievances',
@@ -1101,15 +1109,15 @@ app.post(
 // =========================================================
 // 8. MESS FOOD RATINGS (Authenticated)
 // =========================================================
-app.get('/api/mess/ratings', requireAuth, (req, res) => {
-  const db = readDb();
+app.get('/api/mess/ratings', requireAuth, asyncHandler(async (req, res) => {
+  const db = await readDbAsync();
   if (req.user.role === 'Student') {
     return res.json(
       (db.messRatings || []).filter((r) => String(r.usn || '').toUpperCase() === req.user.usn)
     );
   }
   res.json(db.messRatings || []);
-});
+}));
 
 app.post(
   '/api/mess/ratings',
@@ -1150,8 +1158,8 @@ app.post(
 // =========================================================
 // 9. GATE LOGS (Read: Scoped | Write: Strictly Gate Staff!)
 // =========================================================
-app.get('/api/gate-logs', requireAuth, (req, res) => {
-  const db = readDb();
+app.get('/api/gate-logs', requireAuth, asyncHandler(async (req, res) => {
+  const db = await readDbAsync();
   const targetUsn = resolveScopedUsn(req, req.query.usn);
   let logs = db.gateLogs || [];
   if (req.user.role === 'Student') {
@@ -1160,7 +1168,7 @@ app.get('/api/gate-logs', requireAuth, (req, res) => {
     logs = logs.filter((l) => String(l.usn || '').toUpperCase() === targetUsn);
   }
   res.json(logs);
-});
+}));
 
 app.post(
   '/api/gate-logs',
@@ -1212,8 +1220,8 @@ app.post(
 // =========================================================
 // 10. AO SPECIAL PETITIONS (Scoped Read | Strictly AO Approval)
 // =========================================================
-app.get('/api/ao/petitions', requireAuth, (req, res) => {
-  const db = readDb();
+app.get('/api/ao/petitions', requireAuth, asyncHandler(async (req, res) => {
+  const db = await readDbAsync();
   let list = db.aoPetitions || [];
   if (req.user.role === 'Student') {
     list = list.filter((p) => String(p.usn || '').toUpperCase() === req.user.usn);
@@ -1224,7 +1232,7 @@ app.get('/api/ao/petitions', requireAuth, (req, res) => {
     list = list.filter((p) => String(p.usn || '').toUpperCase() === clean);
   }
   res.json(list);
-});
+}));
 
 app.post(
   '/api/ao/petitions',
@@ -1408,10 +1416,10 @@ function checkLeaveTierAuthorization(role, days) {
   return null;
 }
 
-app.get('/api/admin/leaves', anyAdmin, (req, res) => {
-  const db = readDb();
+app.get('/api/admin/leaves', anyAdmin, asyncHandler(async (req, res) => {
+  const db = await readDbAsync();
   res.json(db.leaves || []);
-});
+}));
 
 app.put(
   '/api/admin/leaves/:id/approve',
@@ -1721,10 +1729,10 @@ app.post(
 // =========================================================
 // 12. SWO OUTPASS PRIVILEGE CONTROLS (Strict Role Guards)
 // =========================================================
-app.get('/api/admin/swo/blocked-students', requireAuth, requireRole('SWO', 'Warden', 'AO'), (req, res) => {
-  const db = readDb();
+app.get('/api/admin/swo/blocked-students', requireAuth, requireRole('SWO', 'Warden', 'AO'), asyncHandler(async (req, res) => {
+  const db = await readDbAsync();
   res.json(db.blockedStudents || []);
-});
+}));
 
 app.post(
   '/api/admin/swo/lock-outing',
@@ -1839,10 +1847,10 @@ app.put(
 // =========================================================
 // 13. HOD ACADEMICS & ATTENDANCE (Authenticated Read | HOD/AO Write)
 // =========================================================
-app.get('/api/academics', requireAuth, (req, res) => {
-  const db = readDb();
+app.get('/api/academics', requireAuth, asyncHandler(async (req, res) => {
+  const db = await readDbAsync();
   res.json(db.academics || []);
-});
+}));
 
 app.put(
   '/api/academics/update',
@@ -1917,10 +1925,10 @@ app.put(
 // =========================================================
 // 14. WARDEN HEALTH ROOM (No Fabricated Doctor or Medicines!)
 // =========================================================
-app.get('/api/health-logs', requireAuth, requireRole('Warden', 'AO', 'SWO'), (req, res) => {
-  const db = readDb();
+app.get('/api/health-logs', requireAuth, requireRole('Warden', 'AO', 'SWO'), asyncHandler(async (req, res) => {
+  const db = await readDbAsync();
   res.json(db.healthLogs || []);
-});
+}));
 
 app.post(
   '/api/health-logs',
@@ -2017,23 +2025,23 @@ app.put(
 // =========================================================
 // 15. REGISTERED STUDENTS DIRECTORY (Strictly Authenticated Admin)
 // =========================================================
-app.get('/api/admin/students', anyAdmin, (req, res) => {
-  const db = readDb();
+app.get('/api/admin/students', anyAdmin, asyncHandler(async (req, res) => {
+  const db = await readDbAsync();
   res.json(db.students || []);
-});
+}));
 
 // =========================================================
 // 16. VEHICLE BOOKINGS (Authenticated & Scoped)
 // =========================================================
-app.get('/api/vehicle-bookings', requireAuth, (req, res) => {
-  const db = readDb();
+app.get('/api/vehicle-bookings', requireAuth, asyncHandler(async (req, res) => {
+  const db = await readDbAsync();
   if (req.user.role === 'Student') {
     return res.json(
       (db.vehicleBookings || []).filter((b) => String(b.usn || '').toUpperCase() === req.user.usn)
     );
   }
   res.json(db.vehicleBookings || []);
-});
+}));
 
 app.post(
   '/api/vehicle-bookings',
@@ -2131,13 +2139,30 @@ app.use((err, req, res, next) => {
 });
 
 if (require.main === module) {
-  app.listen(PORT, '0.0.0.0', () => {
-    const integrity = getIntegrityStatus();
-    console.log(`===============================================`);
-    console.log(`🛡️  AIETNEST Hardened API Server v2.1 on port ${PORT}`);
-    console.log(`🔗 REST API URL: http://localhost:${PORT}/api`);
-    console.log(`✅ DB Integrity: ${integrity.healthy ? 'VERIFIED (SHA-256 v' + integrity.schemaVersion + ')' : 'RECOVERY NEEDED'} | Backups: ${integrity.backupCount}`);
-    console.log(`===============================================`);
+  (async () => {
+    const { engine } = await initDb();
+    const integrity = await getIntegrityStatusAsync();
+    const server = app.listen(PORT, '0.0.0.0', () => {
+      console.log(`===============================================`);
+      console.log(`🛡️  AIETNEST Hardened API Server v2.2 on port ${PORT}`);
+      console.log(`🔗 REST API URL: http://localhost:${PORT}/api`);
+      console.log(`🗄️  Database Engine: ${engine === 'postgresql' ? 'PostgreSQL (ACID Transactions)' : 'JSON Fallback (set DATABASE_URL for PostgreSQL)'}`);
+      console.log(`✅ DB Health: ${integrity.healthy ? 'HEALTHY' : 'DEGRADED'}`);
+      console.log(`===============================================`);
+    });
+
+    const shutdown = async (sig) => {
+      console.log(`[SERVER] Received ${sig}, shutting down gracefully...`);
+      server.close(async () => {
+        await closeDb().catch(() => {});
+        process.exit(0);
+      });
+    };
+    process.on('SIGINT', () => shutdown('SIGINT'));
+    process.on('SIGTERM', () => shutdown('SIGTERM'));
+  })().catch((err) => {
+    console.error('[FATAL STARTUP ERROR]', err.message);
+    process.exit(1);
   });
 }
 

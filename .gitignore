@@ -32,6 +32,9 @@ yarn-error.*
 
 # local env files
 .env*.local
+server/.env
+server/.env.*
+!server/.env.example
 
 # backend secrets, backups, temp & quarantined files
 server/data/db.json
