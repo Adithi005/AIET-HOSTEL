@@ -60,5 +60,7 @@ backend/data/*.corrupt.*
 /frontend/ios
 /frontend/android
 
-# IDE files
+# IDE & Windows shell cache files
 .idea/
+Microsoft/
+frontend/Microsoft/

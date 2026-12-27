@@ -58,6 +58,26 @@ function verifyPassword(password, storedHash) {
   }
 }
 
+const IS_PRODUCTION = process.env.NODE_ENV === 'production';
+
+// Fail closed in production if required security secrets are missing or weak
+if (IS_PRODUCTION) {
+  const missing = [];
+  if (!process.env.AUTH_SECRET || process.env.AUTH_SECRET.length < 32) missing.push('AUTH_SECRET (>=32 chars)');
+  for (const key of [
+    'AO_ADMIN_PASSWORD',
+    'WARDEN_ADMIN_PASSWORD',
+    'SWO_ADMIN_PASSWORD',
+    'HOD_ADMIN_PASSWORD',
+    'GUARD_ADMIN_PASSWORD',
+  ]) {
+    if (!process.env[key]) missing.push(key);
+  }
+  if (missing.length > 0) {
+    throw new Error(`[SECURITY FATAL] Missing required production environment variables: ${missing.join(', ')}`);
+  }
+}
+
 // Admin directory stores ONLY scrypt hashes (configurable via environment variables)
 const ADMIN_USERS = {
   AO: {
@@ -108,10 +128,23 @@ function isStrongPassword(password) {
   return /[A-Za-z]/.test(password) && /\d/.test(password);
 }
 
-// Student directory stores ONLY scrypt hashes (configurable via STUDENT_DEFAULT_PASSWORD / env)
+// Student directory stores ONLY scrypt hashes.
+// In production, NO demo student accounts are seeded unless ENABLE_DEV_SEEDS=1 is explicitly set.
 function buildStudentAuthMap() {
-  const defaultPass = process.env.STUDENT_DEFAULT_PASSWORD || 'student@aiet2026';
   const map = new Map();
+  const seedsEnabled = IS_PRODUCTION
+    ? process.env.ENABLE_DEV_SEEDS === '1'
+    : process.env.ENABLE_DEV_SEEDS !== '0';
+
+  if (!seedsEnabled) {
+    return map;
+  }
+
+  if (IS_PRODUCTION && !process.env.STUDENT_DEFAULT_PASSWORD) {
+    throw new Error('[SECURITY FATAL] ENABLE_DEV_SEEDS=1 in production requires STUDENT_DEFAULT_PASSWORD to be set explicitly.');
+  }
+
+  const defaultPass = process.env.STUDENT_DEFAULT_PASSWORD || 'student@aiet2026';
   const seeds = [
     { usn: '1RV22CS089', email: 'aditya.cs22@rvce.edu.in', name: 'Aditya Sharma' },
     { usn: '1RV22EC045', email: 'rohan.ec22@rvce.edu.in', name: 'Rohan Mehta' },
@@ -131,16 +164,18 @@ function buildStudentAuthMap() {
 
 const STUDENT_USERS = buildStudentAuthMap();
 
-// Warn in console if running with default dev passwords
+// Warn in console when running in non-production with default dev passwords
 if (
-  !process.env.AO_ADMIN_PASSWORD &&
-  !process.env.WARDEN_ADMIN_PASSWORD &&
-  !process.env.SWO_ADMIN_PASSWORD &&
-  !process.env.HOD_ADMIN_PASSWORD
+  !IS_PRODUCTION &&
+  (!process.env.AO_ADMIN_PASSWORD ||
+    !process.env.WARDEN_ADMIN_PASSWORD ||
+    !process.env.SWO_ADMIN_PASSWORD ||
+    !process.env.HOD_ADMIN_PASSWORD ||
+    !process.env.GUARD_ADMIN_PASSWORD)
 ) {
   console.warn(
     '[SECURITY NOTICE] Default dev passwords active in backend memory (hashed via scrypt). ' +
-    'Set AO_ADMIN_PASSWORD, WARDEN_ADMIN_PASSWORD, SWO_ADMIN_PASSWORD, HOD_ADMIN_PASSWORD, STUDENT_DEFAULT_PASSWORD, and AUTH_SECRET in production.'
+    'Set all *_ADMIN_PASSWORD variables, STUDENT_DEFAULT_PASSWORD, and AUTH_SECRET in production.'
   );
 }
 
